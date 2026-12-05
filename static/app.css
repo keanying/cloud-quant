@@ -41,6 +41,7 @@ a.pill:hover { background: #F6F5F1; }
 .pill i { width: 8px; height: 8px; border-radius: 50%; background: #B9BDB7; flex: none; }
 .pill.ok i { background: #5B7966; } .pill.warn i { background: #C89B3C; } .pill.bad i { background: var(--down); }
 .seg-l { font-size: .8rem; color: var(--muted2); padding: 0 6px 0 8px; align-self: center; }
+.pg { display: contents; }
 .page { display: flex; flex-direction: column; gap: var(--gap); outline: none; min-width: 0; }
 .foot { font-size: .78rem; padding: 4px 2px 8px; }
 

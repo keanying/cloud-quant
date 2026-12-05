@@ -238,9 +238,24 @@
   }
 
   /* ---------- 路由 ---------- */
-  let cur = null, timers = [];
+  let cur = null, timers = [], host = null;
   Q.every = (ms, fn) => { timers.push(setInterval(fn, ms)); };
-  Q.rerender = () => { if (cur && cur.render) { dropCharts(); cur.render($("#page")); } };
+  const fail = (el, e) => { el.innerHTML = `<div class="card"><div class="empty down">页面加载失败：${esc(e && e.message || String(e))}</div></div>`; console.error(e); };
+  /**
+   * 每次渲染都换一个新的容器。上一个页面还没跑完的异步代码（比如还在等接口）只会写进已经被换掉的旧容器，
+   * 不会把报错或旧内容写到新页面上。
+   */
+  function newHost() {
+    const page = $("#page"); page.innerHTML = "";
+    host = document.createElement("div"); host.className = "pg"; page.appendChild(host);
+    return host;
+  }
+  Q.rerender = () => {
+    if (!cur || !cur.render) return;
+    dropCharts();
+    const pg = cur, el = newHost();
+    Promise.resolve().then(() => pg.render(el)).catch((e) => fail(el, e));
+  };
   async function route() {
     const id = (location.hash.replace(/^#\/?/, "").split("?")[0]) || "home";
     S.page = Q.pages[id] ? id : "home";
@@ -254,10 +269,11 @@
     closeTip();
     document.title = `QTW · ${n[1]}`;
     renderRail();
-    const el = $("#page");
+    const pg = cur, el = newHost();
     el.innerHTML = '<div class="card"><div class="empty">加载中…</div></div>';
-    try { await cur.render(el); } catch (e) { el.innerHTML = `<div class="card"><div class="empty down">页面加载失败：${esc(e.message)}</div></div>`; console.error(e); }
-    if (cur.refresh) Q.every(cur.every || 5000, () => Promise.resolve().then(() => cur.refresh($("#page"))).catch((e) => console.error(e)));
+    try { await pg.render(el); } catch (e) { fail(el, e); }
+    if (pg !== cur) return; // 等待期间已经切到别的页面
+    if (pg.refresh) Q.every(pg.every || 5000, () => { if (host && host.isConnected) Promise.resolve().then(() => pg.refresh(host)).catch((e) => console.error(e)); });
   }
   /* ---------- SSE 实时推送 ---------- */
   function connectLive() {
@@ -266,7 +282,7 @@
     es.addEventListener("tick", (ev) => {
       try { S.live = JSON.parse(ev.data); } catch (_) { return; }
       renderPills();
-      if (cur && cur.tick) try { cur.tick($("#page"), S.live); } catch (e) { console.error(e); }
+      if (cur && cur.tick && host && host.isConnected) try { cur.tick(host, S.live); } catch (e) { console.error(e); }
     });
   }
   /** 给带 data-px="SYM:mkt" 的元素刷新实时价，涨跌闪一下。 */
