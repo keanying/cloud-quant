@@ -58,8 +58,9 @@ def order_request(symbol: str, market: str, action: str, qty: float, price: floa
                                 "time_in_force": "ioc", "amount": f"{qty:.8f}".rstrip("0").rstrip(".")}
     spec = spec or {"ct_val": 1}
     n = int(math.floor(qty / spec["ct_val"]))
-    p = {"contract": pair, "price": "0", "tif": "ioc", "size": -n if action == "open_short" else n}
-    if action == "close_short":
+    # 单向持仓：size 正=买、负=卖。开多 +n、平多 −n(reduce_only)、开空 −n、平空 +n(reduce_only)
+    p = {"contract": pair, "price": "0", "tif": "ioc", "size": -n if action in ("open_short", "close_long") else n}
+    if action in ("close_short", "close_long"):
         p["reduce_only"] = True
     return "/futures/usdt/orders", p
 
@@ -77,7 +78,7 @@ class GateTrader:
         require(cfg, "gate")
         if market == "spot" and self.testnet:
             raise RuntimeError("Gate 现货没有测试网；请关闭“测试网”后再用实盘，或只做永续测试")
-        if market == "perp" and action == "open_short":
+        if market == "perp" and action in ("open_short", "open_long"):
             _send(build(self.keys, "POST", f"/futures/usdt/positions/{symbol[:-4]}_USDT/leverage",
                         None, query="leverage=1", testnet=self.testnet))
         path, p = order_request(symbol, market, action, qty, price, spec)

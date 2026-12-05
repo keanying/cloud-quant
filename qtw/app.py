@@ -70,7 +70,7 @@ def _persist_tick() -> None:
     except Exception:  # noqa: BLE001
         log.exception("persist marks failed")
     try:
-        ev = engine.poll_stops()
+        ev = engine.poll_stops_all()  # 兜底轮询；推送价越线时 tick 线程会更早处理
         if ev:
             log.info("实时止损：%s", "；".join(ev))
     except Exception:  # noqa: BLE001
@@ -145,6 +145,7 @@ async def lifespan(_app: FastAPI):
         stream._on_host_freeze.append(_kick_after_freeze)
     stream.start()
     _start_persist()
+    engine.start_tick_watcher()
     # Tests set QTW_FORBID_LIVE=1 (conftest). Skip auto worker so lifespan does not
     # hold CYCLE_LOCK / open network during unrelated unit tests.
     import os as _os
@@ -158,12 +159,14 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         worker.stop()
+        engine.stop_tick_watcher()
         _stop_persist()
         stream.stop()
         # Drop the process-wide paper-book singleton so TestClient lifespan
         # cannot leave CYCLE_LOCK / live positions poisoning later unit tests.
         with engine._BOOK_LOCK:
             engine._BOOK = None
+            engine._BOT_BOOKS.clear()
             engine._MARK["venue"] = None
             engine._MARK["dirty"] = False
         try:
@@ -266,9 +269,20 @@ def _closed_trades(fills: list[dict]) -> list[dict]:
     return [f for f in fills if f["action"] == "close"]
 
 
-def _dashboard_data() -> dict:
-    """Shared paper-book snapshot used by /api/dashboard and thin monitoring aliases."""
+def _cfg(bot: str | None = None) -> dict:
+    """主配置，或某个附加机器人的有效配置（bot=main/空 → 主策略）。"""
     cfg = S.load()
+    if not bot or bot == "main":
+        return cfg
+    try:
+        return S.bot_cfg(cfg, bot)
+    except KeyError as e:
+        raise HTTPException(404, f"没有这个机器人：{bot}") from e
+
+
+def _dashboard_data(bot: str | None = None) -> dict:
+    """Shared paper-book snapshot used by /api/dashboard and thin monitoring aliases."""
+    cfg = _cfg(bot)
     bk = engine.book(cfg)
     eq = bk.equity()
     positions = [{"symbol": p.symbol, "market": p.market, "side": p.side, "qty": p.qty, "entry_price": p.entry_price,
@@ -293,7 +307,9 @@ def _dashboard_data() -> dict:
     week_start_eq = float(week_ledger[0]["equity_usdt"]) if week_ledger else bk.starting
     now = utcnow()
     return {
-        "time": iso(now), "time_la": la(now), "time_sh": sh(now), "mode": "live" if S.live_armed(cfg) else "paper",
+        "bot": engine.bot_of(cfg), "funding_total": bk.funding_total(),
+        "time": iso(now), "time_la": la(now), "time_sh": sh(now),
+        "mode": "live" if S.live_armed(cfg) and engine.bot_of(cfg) == "main" else "paper",
         "venue": cfg["venue"], "starting_equity": bk.starting, "equity": eq, "realized": bk.realized,
         "unrealized": eq - bk.realized, "cash_free": max(0.0, eq - bk.gross()) if abs(eq - bk.gross()) < 1e-6 else eq - bk.gross(), "gross": bk.gross(), "net": bk.net(),
         "total_pnl": eq - bk.starting, "total_return": eq / bk.starting - 1,
@@ -313,15 +329,15 @@ def _dashboard_data() -> dict:
 
 
 @app.get("/api/dashboard")
-def dashboard():
-    return ok(_dashboard_data())
+def dashboard(bot: str = ""):
+    return ok(_dashboard_data(bot))
 
 
-def _paper_payload() -> dict:
+def _paper_payload(bot: str = "") -> dict:
     """Shared paper-book fields for /api/paper and monitoring aliases."""
-    d = _dashboard_data()
+    d = _dashboard_data(bot)
     return {k: d[k] for k in (
-        "time", "time_la", "time_sh", "mode", "venue", "starting_equity", "equity",
+        "bot", "funding_total", "time", "time_la", "time_sh", "mode", "venue", "starting_equity", "equity",
         "realized", "book_capital", "realized_pnl", "unrealized", "cash_free", "gross", "net",
         "total_pnl", "total_return",
         "week", "positions", "recent_fills", "ledger", "max_drawdown", "closed_trades",
@@ -330,9 +346,9 @@ def _paper_payload() -> dict:
 
 
 @app.get("/api/paper")
-def paper():
+def paper(bot: str = ""):
     """Thin alias: paper-book snapshot (equity, exposure, positions, fills, ledger)."""
-    return ok(_paper_payload())
+    return ok(_paper_payload(bot))
 
 
 @app.get("/api/paper/book")
@@ -343,13 +359,13 @@ def paper_book_alias():
 
 
 @app.get("/api/paper/equity")
-def paper_equity():
+def paper_equity(bot: str = ""):
     """Ledger equity points with fills / orders / signal_log events attached by time.
 
     Every equity value is a real paper_ledger snapshot or the book's current
     official equity(). No interpolated or mock mid-points are returned.
     """
-    cfg = S.load()
+    cfg = _cfg(bot)
     return ok(equity_series.for_book(engine.book(cfg)))
 
 
@@ -428,10 +444,11 @@ def risk_overview():
 
 
 @app.get("/api/signals")
-def signals(quotes: bool = True):
-    cfg = S.load()
+def signals(quotes: bool = True, bot: str = ""):
+    cfg = _cfg(bot)
     sig = engine.compute_signals(cfg, with_quotes=quotes)
-    sig["csv"] = engine.export_signals_csv(sig)
+    if engine.bot_of(cfg) == "main":
+        sig["csv"] = engine.export_signals_csv(sig)
     sig["cycle"] = _signal_cycle_meta(cfg, sig)
     try:
         from . import signal_log
@@ -489,9 +506,9 @@ def candles(symbol: str, bars: int = 300, market: str = "spot"):
 
 # ---------------- 纸面 / 自动交易 ----------------
 @app.post("/api/cycle")
-def cycle():
+def cycle(bot: str = ""):
     try:
-        return ok(engine.run_cycle(S.load(), note="手动执行"))
+        return ok(engine.run_cycle(_cfg(bot), note="手动执行"))
     except MarketDataError as e:
         raise HTTPException(502, str(e)) from e
 
@@ -524,14 +541,14 @@ def kill():
 
 
 @app.post("/api/paper/flatten")
-def paper_flatten():
+def paper_flatten(bot: str = ""):
     """一键清仓：按官方价平掉全部纸面持仓。实盘仅在闸门全开时发减仓单；默认纸面、不关闭自动交易。"""
-    return ok(engine.flatten_all())
+    return ok(engine.flatten_all(_cfg(bot)))
 
 
 @app.post("/api/positions/{symbol}/close")
-def position_close(symbol: str):
-    out = engine.close_position(symbol)
+def position_close(symbol: str, bot: str = ""):
+    out = engine.close_position(symbol, _cfg(bot))
     if not out.get("ok"):
         err = out.get("error") or "平仓失败"
         code = 404 if "无" in err and "持仓" in err else 409
@@ -540,18 +557,78 @@ def position_close(symbol: str):
 
 
 @app.post("/api/positions/{symbol}/halt")
-def position_halt(symbol: str):
-    return ok(engine.set_halt(symbol, True))
+def position_halt(symbol: str, bot: str = ""):
+    return ok(engine.set_halt(symbol, True, _cfg(bot)))
 
 
 @app.post("/api/positions/{symbol}/resume")
-def position_resume(symbol: str):
-    return ok(engine.set_halt(symbol, False))
+def position_resume(symbol: str, bot: str = ""):
+    return ok(engine.set_halt(symbol, False, _cfg(bot)))
+
+
+# ---------------- 量化自动交易（多机器人 · 实时） ----------------
+def _bot_summary(cfg_all: dict, bid: str) -> dict:
+    c = S.bot_cfg(cfg_all, bid)
+    st = c["strategy"]
+    b = (cfg_all.get("bots") or {}).get(bid, {})
+    enabled = True if bid == "main" else bool(b.get("enabled"))
+    out = {"id": bid, "name": "主策略 4h 双均线" if bid == "main" else c.get("_bot_name", bid), "enabled": enabled,
+           "paper_only": bid != "main", "interval": st["interval"], "exec_market": st.get("exec_market", "perp"),
+           "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": st.get("trend_ma", 0),
+           "atr_stop_mult": st["atr_stop_mult"], "btc_regime_ma": st.get("btc_regime_ma", 0),
+           "btc_regime_interval": st.get("btc_regime_interval") or st["interval"],
+           "starting_equity": c["risk"]["starting_equity_usdt"], "validated": bid == "main",
+           "worker": (worker.status().get("bots") or {}).get(bid, {})}
+    if bid != "main" and not enabled and not engine.bot_db_path(bid).exists():
+        return {**out, "equity": None, "positions": [], "long_notional": 0.0, "short_notional": 0.0}
+    bk = engine.book(c)
+    eq = bk.equity()
+    pos = [{"symbol": p.symbol, "market": p.market, "side": p.side, "qty": p.qty, "entry_price": p.entry_price,
+            "entry_time": p.entry_time, "mark_price": p.mark_price, "mark_time": p.mark_time, "stop_price": p.stop_price,
+            "notional": p.qty * p.mark_price, "upnl": p.upnl(), "upnl_pct": p.upnl_pct(), "halted": p.symbol in bk.halts,
+            "tp_price": (p.entry_price + p.direction * float(st.get("tp_r") or 0) * abs(p.entry_price - p.stop_price))
+            if float(st.get("tp_r") or 0) > 0 else None}
+           for p in bk.positions.values()]
+    return {**out, "equity": eq, "starting_book": bk.starting, "total_return": eq / bk.starting - 1 if bk.starting else 0,
+            "realized_pnl": bk.realized - bk.starting, "unrealized": eq - bk.realized, "gross": bk.gross(), "net": bk.net(),
+            "long_notional": sum(x["notional"] for x in pos if x["side"] == "long"),
+            "short_notional": sum(x["notional"] for x in pos if x["side"] == "short"),
+            "funding_total": bk.funding_total(), "positions": pos, "recent_fills": list(reversed(bk.fills()[-20:])),
+            "ledger": [{"time": r["time"], "equity": float(r["equity_usdt"])} for r in bk.ledger()[-300:]]}
+
+
+@app.get("/api/autotrade")
+def autotrade():
+    """量化自动交易页：所有机器人（主策略 + 附加）的账本摘要、实时执行状态、实盘闸门。只读，不发起新行情请求。"""
+    cfg = S.load()
+    live_ok, reasons = guard.check(cfg, cfg["venue"])
+    bots = [_bot_summary(cfg, b) for b in S.bot_ids(cfg, enabled_only=False)]
+    st = stream.status(cfg["venue"])
+    return ok({"time": iso(utcnow()), "time_sh": sh(utcnow()), "venue": cfg["venue"],
+               "mode": "live" if S.live_armed(cfg) else "paper", "live_gate_open": live_ok, "live_block_reasons": reasons,
+               "worker": worker.status(), "realtime": {**cfg.get("realtime", {}), "tick_watcher": dict(engine.TICK_STATS),
+                                                       "stream_mode": st.get("mode"), "quotes_ws_fresh": st.get("quotes_ws_fresh")},
+               "symbols": cfg["symbols"], "risk": cfg["risk"], "bots": bots})
+
+
+@app.post("/api/bots/{bot}/{action}")
+def bot_ctl(bot: str, action: str):
+    """启用 / 停用附加机器人（主策略由 /api/worker/start|stop 控制）。停用不平仓，持仓仍受止损保护直到手动平仓。"""
+    if bot == "main":
+        raise HTTPException(400, "主策略请用 /api/worker/start 或 /api/worker/stop")
+    cfg = S.load()
+    if bot not in (cfg.get("bots") or {}):
+        raise HTTPException(404, f"没有这个机器人：{bot}")
+    if action not in ("enable", "disable"):
+        raise HTTPException(404)
+    S.update({"bots": {bot: {"enabled": action == "enable"}}})
+    worker.kick(f"bot {bot} {action}")
+    return ok(_bot_summary(S.load(), bot))
 
 
 @app.post("/api/paper/reset")
-def paper_reset():
-    cfg = S.load()
+def paper_reset(bot: str = ""):
+    cfg = _cfg(bot)
     if worker.status()["running"]:
         raise HTTPException(409, "请先停止自动交易")
     engine.book(cfg).reset(cfg["risk"]["starting_equity_usdt"])
@@ -674,7 +751,7 @@ def backtest(body: dict = Body(default={})):
     cfg = S.load()
     if body.get("venue") in ("okx", "gate"):
         cfg["venue"] = body["venue"]
-    for k in ("fast_ma", "slow_ma", "atr_stop_mult", "confirm_bars"):
+    for k in ("fast_ma", "slow_ma", "atr_stop_mult", "confirm_bars", "exec_market"):
         if body.get(k) is not None:
             cfg["strategy"][k] = body[k]
     cfg = S.validate(cfg)
@@ -720,7 +797,7 @@ def _export_bt(run_id, summ, eqdf, tr, venue, prov):
     d.mkdir(parents=True, exist_ok=True)
     tag = {"run_id": run_id, "venue": venue, "data_source": prov["data_source"], "fetched_at": prov["fetched_at"]}
     eqdf.assign(**tag).to_csv(d / "backtest_equity.csv", index=False)
-    tr.assign(**tag, price_market=tr["side"].map({"long": "spot", "short": "perp"})).to_csv(d / "backtest_trades.csv", index=False)
+    tr.assign(**tag, price_market=tr["market"] if "market" in tr else tr["side"].map({"long": "spot", "short": "perp"})).to_csv(d / "backtest_trades.csv", index=False)
     pd.DataFrame([{"metric": k, "value": v} for k, v in {"run_id": run_id, **summ}.items()]).to_csv(
         d / "backtest_summary.csv", index=False)
 
@@ -825,3 +902,9 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 @app.get("/")
 def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/autotrade")
+def autotrade_page():
+    """v2 浅色「量化自动交易」页（多机器人 · 全天多空 · 实时止损）。"""
+    return FileResponse(STATIC_DIR / "v2" / "autotrade.html")

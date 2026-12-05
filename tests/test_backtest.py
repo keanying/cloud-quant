@@ -82,7 +82,9 @@ def nobal():
 
 def test_longs_use_spot_and_shorts_use_perp_prices():
     data = book(4)
-    r = run_backtest(data, nobal())  # 关闭调仓：调仓加仓会把入场价变成加权均价
+    c = nobal()
+    c["strategy"]["exec_market"] = "split"  # 旧版：多=现货、空=永续
+    r = run_backtest(data, c)  # 关闭调仓：调仓加仓会把入场价变成加权均价
     tr = r["trades"]
     assert (tr.side == "long").any() and (tr.side == "short").any()
     for _, t in tr.iterrows():
@@ -133,3 +135,19 @@ def test_pyramid_off_by_default_and_bounded():
     assert r["summary"]["total_return"] != base["summary"]["total_return"]
     with pytest.raises(ValueError):
         S.validate({**c, "strategy": {**c["strategy"], "pyramid_r": 0.2}})
+
+
+def test_perp_exec_both_sides_use_perp_prices_and_fee():
+    """多空都走永续：所有成交都在永续，按永续开盘价、永续 taker 费率，信号只看永续。"""
+    data = book(4)
+    c = nobal()
+    c["strategy"]["exec_market"] = "perp"
+    r = run_backtest(data, c)
+    tr = r["trades"]
+    assert (tr.side == "long").any() and (tr.side == "short").any()
+    assert (tr.market == "perp").all()
+    for _, t in tr.iterrows():
+        src = data["perp"][t.symbol].set_index("open_time")
+        assert t.entry_price == pytest.approx(src.loc[pd.Timestamp(t.entry_time), "open"])
+    s = r["summary"]
+    assert s["exec_market"] == "perp" and s["long_prices"].startswith("perp") and s["conflict_flat_bars"] == 0

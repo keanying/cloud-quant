@@ -83,6 +83,16 @@ class OkxPublic:
             raise MarketDataError(f"OKX 无 {symbol} 永续标记价")
         return self._q(Quote(symbol, "perp", float(d[0]["markPx"]), "mark", from_ms(d[0]["ts"]), self.venue))
 
+    def funding_history(self, symbol: str, limit: int = 100) -> list[tuple[int, float]]:
+        """官方已结算资金费率历史 [(结算时间 ms, 费率), ...]，时间升序。优先用实际结算费率 realizedRate。"""
+        d = self._data("/api/v5/public/funding-rate-history", {"instId": swap_id(symbol), "limit": min(100, int(limit))})
+        out = []
+        for r in d:
+            v = r.get("realizedRate") or r.get("fundingRate")
+            if v not in (None, "") and r.get("fundingTime"):
+                out.append((int(r["fundingTime"]), float(v)))
+        return sorted(out)
+
     def perp_spec(self, symbol: str) -> dict:
         d = self._data("/api/v5/public/instruments", {"instType": "SWAP", "instId": swap_id(symbol)})
         if not d:

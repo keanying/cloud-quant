@@ -62,7 +62,8 @@ def _send(req: dict) -> dict:
 
 
 def order_payload(symbol: str, market: str, action: str, qty: float, price: float, spec: dict | None = None) -> dict:
-    """action: open_long(现货买) / close_long(现货卖) / open_short(永续卖) / close_short(永续买, reduceOnly)。"""
+    """现货：open_long(买) / close_long(卖)。永续：open_long(买) / close_long(卖, reduceOnly) /
+    open_short(卖) / close_short(买, reduceOnly)。"""
     base = symbol[:-4]
     if market == "spot":
         if action == "open_long":
@@ -72,9 +73,10 @@ def order_payload(symbol: str, market: str, action: str, qty: float, price: floa
                 "tgtCcy": "base_ccy", "sz": f"{qty:.8f}".rstrip("0").rstrip(".")}
     spec = spec or {"ct_val": 1, "lot_sz": 1}
     lots = math.floor(qty / spec["ct_val"] / spec["lot_sz"]) * spec["lot_sz"]
+    # 永续（单向持仓 net 模式）：开多=买、平多=卖(reduceOnly)、开空=卖、平空=买(reduceOnly)
     p = {"instId": f"{base}-USDT-SWAP", "tdMode": "isolated", "ordType": "market",
-         "side": "sell" if action == "open_short" else "buy", "sz": f"{lots:g}"}
-    if action == "close_short":
+         "side": "sell" if action in ("open_short", "close_long") else "buy", "sz": f"{lots:g}"}
+    if action in ("close_short", "close_long"):
         p["reduceOnly"] = True
     return p
 
@@ -90,7 +92,7 @@ class OkxTrader:
     def place_order(self, cfg: dict, symbol, market, action, qty, price, spec=None) -> dict:
         from .guard import require
         require(cfg, "okx")
-        if market == "perp" and action == "open_short":
+        if market == "perp" and action in ("open_short", "open_long"):
             _send(build(self.keys, "POST", "/api/v5/account/set-leverage",
                         {"instId": f"{symbol[:-4]}-USDT-SWAP", "lever": "1", "mgnMode": "isolated"}, self.demo))
         return _send(build(self.keys, "POST", "/api/v5/trade/order",

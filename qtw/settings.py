@@ -21,6 +21,11 @@ DEFAULTS: dict[str, Any] = {
     "strategy": {
         "rule_id": "dual_ma_trend_4h_v1",
         "interval": "4h",
+        # 2026-12-05：执行市场。perp = 多空都在 USDT 永续（1 倍保证金，信号只看永续 K 线，纸面按官方资金费率记资金费）；
+        # split = 旧版「多=现货、空=永续」，信号 = combine(现货, 永续)。旧版现货持仓在切换后仍按原市场离场。
+        "exec_market": "perp",
+        # BTC 熊市过滤用的 K 线周期（空 = 与 interval 相同）。短周期机器人用 4h 才能沿用 SMA1200≈日线 SMA200 的口径
+        "btc_regime_interval": "",
         # 2026-11-10 12:30：由 20/60 改为 50/150。官方 Gate / OKX 4h 长历史（4500 根，2024-10 起）上，
         # 20/60 在调参窗口之前（2024-12-31 ~ 2026-03-05）亏 −41%（回撤 −47.6%）；40~60 / 120~200 慢均线是一片平台，
         # 50/150 两段都为正：Gate +27.0% / +21.9%、OKX +30.3% / +25.0%，整段回撤约 −28%，压力费率同向
@@ -97,7 +102,22 @@ DEFAULTS: dict[str, Any] = {
     # 永续 maker 0.02% / taker 0.051%。策略在下一根开盘以市价成交，按 taker 计费、每条市价腿各收一次。
     # taker_bps 为旧版单一费率字段（仅在缺少分市场费率时回退使用）。
     "fees": {"spot_taker_bps": 10.0, "spot_maker_bps": 8.0, "perp_taker_bps": 5.1, "perp_maker_bps": 2.0, "taker_bps": 4.0},
-    "worker": {"enabled": True, "interval_sec": 60},  # 7×24 纸面自动交易（服务运行即运行；紧急停止会关闭）
+    "worker": {"enabled": True, "interval_sec": 60},
+    # 2026-12-05：实时执行。tick_stops = 每个 WS 推送价一到就检查 ATR 止损 / 止盈（不再最多等 15 秒轮询）；
+    # funding = 纸面永续持仓按交易所官方资金费率历史记资金费（多头在正费率时付、空头收）
+    "realtime": {"tick_stops": True, "funding": True},
+    # 2026-12-05：附加机器人（各自独立的纸面账本 data/bot_<id>.sqlite，与主策略不共用资金）。
+    # 只在纸面运行（永不发实盘单）；参数没有经过长历史回测验证，默认关闭。strategy / risk 覆盖主配置的同名字段
+    "bots": {
+        "fast": {
+            "name": "短周期 1h 双均线",
+            "enabled": False,
+            "strategy": {"rule_id": "dual_ma_trend_1h_fast", "interval": "1h", "fast_ma": 50, "slow_ma": 150, "trend_ma": 100,
+                         "btc_regime_ma": 1200, "btc_regime_interval": "4h",
+                         "port_vol_lookback": 720, "name_vol_lookback": 480, "lookback_bars": 200},
+            "risk": {"starting_equity_usdt": 1000.0},
+        },
+    },  # 7×24 纸面自动交易（服务运行即运行；紧急停止会关闭）
     "live": {
         "mode": "paper",  # paper | live
         "live_enabled": False,
@@ -163,6 +183,12 @@ def validate(s: dict) -> dict:
                 raise ValueError("手续费需在 0–100 bps 之间")
     if st["interval"] not in ("15m", "1h", "4h", "1d"):
         raise ValueError("K 线周期只支持 15m / 1h / 4h / 1d")
+    st["exec_market"] = str(st.get("exec_market", "perp") or "perp")
+    if st["exec_market"] not in ("perp", "split"):
+        raise ValueError("执行市场只能是 perp（多空都走永续）或 split（多=现货、空=永续）")
+    st["btc_regime_interval"] = str(st.get("btc_regime_interval", "") or "")
+    if st["btc_regime_interval"] not in ("", "15m", "1h", "4h", "1d"):
+        raise ValueError("BTC 熊市过滤周期只支持 空 / 15m / 1h / 4h / 1d")
     st["fast_ma"], st["slow_ma"], st["atr_period"] = int(st["fast_ma"]), int(st["slow_ma"]), int(st["atr_period"])
     if not (2 <= st["fast_ma"] < st["slow_ma"] <= 400):
         raise ValueError("需要 2 ≤ 快线 < 慢线 ≤ 400")
@@ -233,7 +259,50 @@ def validate(s: dict) -> dict:
     if s["live"]["mode"] not in ("paper", "live"):
         raise ValueError("模式只能是 paper 或 live")
     s["worker"]["interval_sec"] = max(60, int(s["worker"]["interval_sec"]))
+    rt = s.setdefault("realtime", {})
+    rt["tick_stops"], rt["funding"] = bool(rt.get("tick_stops", True)), bool(rt.get("funding", True))
+    bots = s.get("bots") or {}
+    if not isinstance(bots, dict):
+        raise ValueError("bots 必须是 {id: 配置}")
+    for bid, b in bots.items():
+        if not str(bid).isidentifier() or bid == "main" or len(str(bid)) > 24:
+            raise ValueError(f"机器人 id 无效：{bid}（字母数字下划线，且不能叫 main）")
+        b["enabled"] = bool(b.get("enabled", False))
+        validate_bot(s, bid)  # 合并后的有效配置也必须通过同一套风控校验
     return s
+
+
+def bot_cfg(s: dict, bot: str | None) -> dict:
+    """某个机器人的有效配置：主配置 + 该机器人的 strategy / risk 覆盖，带 _bot 标记。main / 空 = 主策略。"""
+    if not bot or bot == "main":
+        return {**s, "_bot": "main"}
+    b = (s.get("bots") or {}).get(bot)
+    if b is None:
+        raise KeyError(f"没有这个机器人：{bot}")
+    out = copy.deepcopy({k: v for k, v in s.items() if k != "bots"})
+    out["strategy"] = _merge(out["strategy"], b.get("strategy") or {})
+    out["risk"] = _merge(out["risk"], b.get("risk") or {})
+    out["_bot"], out["_bot_name"] = bot, b.get("name") or bot
+    return out
+
+
+def validate_bot(s: dict, bot: str) -> None:
+    c = bot_cfg(s, bot)
+    c.pop("_bot", None)
+    c.pop("_bot_name", None)
+    c["bots"] = {}
+    try:
+        validate(c)
+    except ValueError as e:
+        raise ValueError(f"机器人 {bot}：{e}") from None
+    b = s["bots"][bot]
+    b["strategy"] = {k: c["strategy"][k] for k in (b.get("strategy") or {})}
+    b["risk"] = {k: c["risk"][k] for k in (b.get("risk") or {})}
+
+
+def bot_ids(s: dict, enabled_only: bool = True) -> list[str]:
+    """主策略 + 附加机器人 id（main 永远在第一位）。"""
+    return ["main"] + [k for k, v in (s.get("bots") or {}).items() if v.get("enabled") or not enabled_only]
 
 
 def save(s: dict) -> dict:

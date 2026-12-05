@@ -1,8 +1,9 @@
 """dual_ma_trend_4h_v1：SMA(快) vs SMA(慢)，只用已收盘 K 线，无前视。
 
 第 t 根 K 线收盘后得到的信号，最早只能在第 t+1 根开盘（回测）或之后（纸面/实盘）执行。
-  快线 > 慢线 → +1 做多 → 现货多头
-  快线 < 慢线 → -1 做空 → USDT 永续空头（1 倍保证金）
+  快线 > 慢线 → +1 做多；快线 < 慢线 → -1 做空
+  执行市场（strategy.exec_market）：perp（默认）= 多空都在 USDT 永续（1 倍保证金，计资金费）；
+  split（旧版）= 多头走现货、空头走 USDT 永续
   否则/数据不足 → 0 空仓
 信号确认：原始方向需在最近 confirm_bars 根已收盘 K 线上保持一致才生效，否则视为 0（空仓），过滤刚交叉就回头的假信号。
 趋势过滤（trend_ma>0，仅作用于入场）：做多需上一根收盘 > 该市场 SMA(trend_ma)，做空需 < SMA(trend_ma)；
@@ -131,8 +132,26 @@ def side_of(sig: int) -> str:
     return {1: "long", -1: "short"}.get(int(sig), "flat")
 
 
-def market_of(sig: int) -> str:
+EXEC_MARKETS = ("perp", "split")
+
+
+def exec_market(st: dict | None) -> str:
+    """执行市场：perp = 多空都在 USDT 永续（1 倍，计资金费）；split = 旧版「多=现货、空=永续」。"""
+    return "split" if str((st or {}).get("exec_market", "perp")) == "split" else "perp"
+
+
+def market_of(sig: int, mode: str = "split") -> str:
+    if mode == "perp":
+        return "perp" if int(sig) in (1, -1) else "-"
     return {1: "spot", -1: "perp"}.get(int(sig), "-")
+
+
+def exec_signal(spot_sig, perp_sig, mode: str = "split"):
+    """按执行市场合成信号：perp 模式只看永续自己的已收盘 K 线（多空同一市场，不需要跨市场合成）；
+    split 模式沿用 combine(现货, 永续)。"""
+    if mode == "perp":
+        return np.asarray(perp_sig, dtype=int)
+    return combine(spot_sig, perp_sig)
 
 
 def last_cross(ind: pd.DataFrame) -> pd.Timestamp | None:

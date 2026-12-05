@@ -19,50 +19,164 @@ from .paper import ORDER_COLS, PaperBook
 from .paths import OUTPUT_DIR
 from .backtest import short_breaker
 from .risk import cap_at_entry, scale_to_room, size
-from .strategy import bar_close_equity, btc_regime_blocks_long, combine, indicators, last_cross, market_of, name_vol_mult, port_vol_factor, side_of, trend_ok, chop_ok
+from .strategy import bar_close_equity, btc_regime_blocks_long, combine, exec_market, exec_signal, indicators, last_cross, market_of, name_vol_mult, port_vol_factor, side_of, trend_ok, chop_ok
 from .timeutil import iso, la, sh, utcnow
 
 log = logging.getLogger(__name__)
 ADVICE = {1: "做多", -1: "做空", 0: "空仓"}
 MARKET_CN = {"spot": "现货", "perp": "USDT 永续", "-": "—"}
-_BOOK: PaperBook | None = None
+_BOOK: PaperBook | None = None  # 主策略账本（data/qtw.sqlite）
+_BOT_BOOKS: dict[str, PaperBook] = {}  # 附加机器人账本（data/bot_<id>.sqlite），各自独立资金
 _BOOK_LOCK = threading.Lock()
 CYCLE_LOCK = threading.Lock()
 
 
+def bot_of(cfg: dict | None) -> str:
+    return (cfg or {}).get("_bot") or "main"
+
+
+def bot_db_path(bot: str):
+    return db.db_path().with_name(f"bot_{bot}.sqlite")
+
+
+def _fee_map(cfg: dict) -> dict:
+    return {m: S.taker_rate(cfg, m) for m in ("spot", "perp")}
+
+
 def book(cfg: dict | None = None) -> PaperBook:
+    """该配置所属机器人的纸面账本（cfg 无 _bot 标记 = 主策略）。"""
     global _BOOK
+    bid = bot_of(cfg)
     with _BOOK_LOCK:
-        if _BOOK is None:
+        bk = _BOOK if bid == "main" else _BOT_BOOKS.get(bid)
+        if bk is None:
             cfg = cfg or S.load()
-            _BOOK = PaperBook(cfg["risk"]["starting_equity_usdt"], cfg["fees"].get("taker_bps", 4.0),
-                              fee_by_market={m: S.taker_rate(cfg, m) for m in ("spot", "perp")})
+            conn = None if bid == "main" else db.connect(bot_db_path(bid))
+            bk = PaperBook(cfg["risk"]["starting_equity_usdt"], cfg["fees"].get("taker_bps", 4.0), conn=conn,
+                           fee_by_market=_fee_map(cfg))
+            if bid == "main":
+                _BOOK = bk
+            else:
+                _BOT_BOOKS[bid] = bk
         elif cfg:
-            _BOOK.set_fees(float(cfg["fees"].get("taker_bps", 4.0)) / 10_000, {m: S.taker_rate(cfg, m) for m in ("spot", "perp")})
+            bk.set_fees(float(cfg["fees"].get("taker_bps", 4.0)) / 10_000, _fee_map(cfg))
         if cfg:
             _MARK["venue"] = cfg["venue"]
-        return _BOOK
+            _MARK.setdefault("tp", {})[bid] = float((cfg.get("strategy") or {}).get("tp_r", 0) or 0)
+            _MARK["tick_stops"] = bool((cfg.get("realtime") or {}).get("tick_stops", True))
+        return bk
 
 
-_MARK = {"venue": None, "dirty": False}
+def all_books() -> list[tuple[str, PaperBook]]:
+    out = [("main", _BOOK)] if _BOOK is not None else []
+    return out + list(_BOT_BOOKS.items())
+
+
+def drop_books() -> None:
+    """进程退出 / 测试隔离：丢弃缓存的账本对象（数据仍在 SQLite）。"""
+    global _BOOK
+    with _BOOK_LOCK:
+        _BOOK = None
+        _BOT_BOOKS.clear()
+
+
+_MARK = {"venue": None, "dirty": False, "tp": {}, "tick_stops": True}
+_TICK = threading.Event()  # 推送价越过止损 / 止盈线 → 立即跑 poll_stops
+TICK_STATS = {"triggers": 0, "last_trigger": "", "last_events": [], "running": False}
+
+
+def _crossed(p, px: float, tp_r: float) -> bool:
+    if (p.side == "long" and px <= p.stop_price) or (p.side == "short" and px >= p.stop_price):
+        return True
+    return take_profit_hit(p, px, {"tp_r": tp_r})
 
 
 def mark_from_stream(q) -> None:
-    """WS/REST 实时报价回调：只给“同交易所 + 同市场”的纸面持仓计价（现货多用现货价，永续空用永续标记价）。"""
-    if _BOOK is None or q.venue.lower() != _MARK["venue"]:
+    """WS/REST 实时报价回调：只给“同交易所 + 同市场”的纸面持仓计价（现货持仓用现货价，永续持仓用永续标记价）。
+    价格越过某个持仓的止损 / 止盈线时唤醒止损线程，立即离场（不等 15 秒轮询）。"""
+    if q.venue.lower() != _MARK.get("venue"):
         return
-    p = _BOOK.positions.get(q.symbol)
-    if p and p.market == q.market:
-        _BOOK.mark(q.symbol, q.price, iso(q.ts), q.data_source)
-        _MARK["dirty"] = True
+    hit = False
+    for bid, bk in all_books():
+        p = bk.positions.get(q.symbol)
+        if p and p.market == q.market:
+            bk.mark(q.symbol, q.price, iso(q.ts), q.data_source)
+            _MARK["dirty"] = True
+            if _crossed(p, float(q.price), _MARK.get("tp", {}).get(bid, 0.0)):
+                hit = True
+    if hit and _MARK.get("tick_stops", True):
+        _TICK.set()
 
 
 def persist_marks() -> bool:
-    if _BOOK is not None and _MARK["dirty"]:
+    if _MARK.get("dirty"):
         _MARK["dirty"] = False
-        _BOOK.save()
+        for _, bk in all_books():
+            bk.save()
         return True
     return False
+
+
+def poll_stops_all(cfg: dict | None = None) -> list[str]:
+    """所有已启用机器人（主策略 + 附加）各检查一次实时止损 / 止盈。"""
+    cfg = cfg or S.load()
+    out = []
+    ids = S.bot_ids(cfg)
+    # 已停用但账本里还有持仓的机器人：止损 / 止盈保护继续生效，直到手动平仓
+    ids += [b for b in (cfg.get("bots") or {}) if b not in ids and (b in _BOT_BOOKS or bot_db_path(b).exists())]
+    for bid in ids:
+        try:
+            ev = poll_stops(S.bot_cfg(cfg, bid))
+        except KeyError:
+            continue
+        out += [f"[{bid}] {e}" if bid != "main" else e for e in ev]
+    return out
+
+
+_tick_stop = threading.Event()
+_tick_thread: threading.Thread | None = None
+
+
+def _tick_loop():
+    import time
+    TICK_STATS["running"] = True
+    try:
+        while not _tick_stop.is_set():
+            if not _TICK.wait(1.0):
+                continue
+            _TICK.clear()
+            if CYCLE_LOCK.locked():  # 完整周期正在跑：稍后重试，不丢这次触发
+                time.sleep(0.5)
+                _TICK.set()
+                continue
+            try:
+                ev = poll_stops_all()
+            except Exception as e:  # noqa: BLE001 — 止损线程不能死
+                log.warning("实时止损检查失败：%s", e)
+                ev = []
+            TICK_STATS["triggers"] += 1
+            TICK_STATS["last_trigger"] = iso(utcnow())
+            if ev:
+                TICK_STATS["last_events"] = ev[-10:]
+            time.sleep(1.0)  # 节流：报价失败时不会每个 tick 都打 REST
+    finally:
+        TICK_STATS["running"] = False
+
+
+def start_tick_watcher() -> None:
+    global _tick_thread
+    if _tick_thread and _tick_thread.is_alive():
+        return
+    _tick_stop.clear()
+    _tick_thread = threading.Thread(target=_tick_loop, name="qtw-tick-stops", daemon=True)
+    _tick_thread.start()
+
+
+def stop_tick_watcher(timeout: float = 3.0) -> None:
+    _tick_stop.set()
+    t = _tick_thread
+    if t and t.is_alive():
+        t.join(timeout=timeout)
 
 
 def take_profit_hit(p, px: float, st: dict) -> bool:
@@ -191,7 +305,7 @@ def _btc_regime_state(cfg: dict) -> dict:
     if not n:
         return {"n": 0, "blocked": False, "error": ""}
     try:
-        df = mcache.candles(cfg["venue"], "BTCUSDT", st["interval"], n + 5, "spot")
+        df = mcache.candles(cfg["venue"], "BTCUSDT", st.get("btc_regime_interval") or st["interval"], n + 5, "spot")
         b = btc_regime_blocks_long(df["close"], n)
         return {"n": n, "blocked": bool(b.iloc[-1]) if len(b) else False, "error": ""}
     except Exception as e:  # noqa: BLE001 —— 真实错误原样上报
@@ -234,6 +348,7 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
     cfg = vol_scaled_cfg(cfg, book(cfg))
     st, rk = cfg["strategy"], cfg["risk"]
     venue = cfg["venue"]
+    xm = exec_market(st)
     need = max(st["lookback_bars"], st["slow_ma"] + st["atr_period"] + 5, int(st.get("trend_ma", 0) or 0) + 5,
                int(st.get("chop_n", 0) or 0) + 5)
     cn, cmax = int(st.get("chop_n", 0) or 0), float(st.get("chop_max", 50) or 50)
@@ -268,13 +383,20 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
             continue
         ssig = int(ind["spot"]["signal"].iloc[-1]) if "spot" in ind else 0
         psig = int(ind["perp"]["signal"].iloc[-1]) if "perp" in ind else 0
-        sig = int(combine([ssig], [psig])[0])
-        side, mkt = side_of(sig), market_of(sig)
-        use = mkt if mkt in ind else ("spot" if "spot" in ind else "perp")
+        sig = int(exec_signal([ssig], [psig], xm)[0])
+        side, mkt = side_of(sig), market_of(sig, xm)
+        if xm == "perp":
+            use = "perp" if "perp" in ind else "spot"  # 永续 K 线缺失时只展示现货，不会据此入场
+        else:
+            use = mkt if mkt in ind else ("spot" if "spot" in ind else "perp")
         src = ind[use]
         last = src.iloc[-1]
         # 合成信号序列（两市场按开盘时间对齐）→ 信号起始时间
-        if "spot" in ind and "perp" in ind:
+        if xm == "perp":
+            j = src[["open_time", "close_time", "signal"]].copy()
+            if use != "perp":
+                j["signal"] = 0
+        elif "spot" in ind and "perp" in ind:
             j = ind["spot"][["open_time", "close_time", "signal"]].merge(
                 ind["perp"][["open_time", "signal"]], on="open_time", suffixes=("_s", "_p"))
             j["signal"] = combine(j["signal_s"], j["signal_p"])
@@ -293,12 +415,15 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
                 prev_sig = int(j["signal"].iloc[at - 1]) if at > 0 else None
         as_of = last["close_time"]
         warn = [f"{m} 数据不可用：{errs.get(f'{sym}:{m}', 'K 线不足')}" for m in ("spot", "perp") if m not in ind]
+        if xm == "perp" and "perp" not in ind:
+            warn.append("多空都走永续：永续 K 线不可用，本标的暂不交易")
         if "spot" in ind and "perp" in ind and ind["spot"]["close_time"].iloc[-1] != ind["perp"]["close_time"].iloc[-1]:
             warn.append("现货与永续最新收盘 K 线时间不一致")
         row = {
             "symbol": sym, "rule_id": st["rule_id"], "signal": sig, "advice": ADVICE[sig], "side": side,
             "market": mkt, "market_cn": MARKET_CN[mkt], "signal_market": use,
-            "spot_signal": ssig, "perp_signal": psig, "conflict": bool(ssig == 1 and psig == -1),
+            "spot_signal": ssig, "perp_signal": psig, "conflict": bool(xm == "split" and ssig == 1 and psig == -1),
+            "exec_market": xm, "bot": bot_of(cfg),
             "bar_close": float(last["close"]),
             "sma_fast": float(last["sma_fast"]), "sma_slow": float(last["sma_slow"]), "atr": float(last["atr"]),
             "spot_close": float(ind["spot"]["close"].iloc[-1]) if "spot" in ind else None,
@@ -322,7 +447,7 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
                 row["error"] = f"报价失败：{e}"
         row["ref_price"], row["ref_price_kind"] = px, kind
         pos = bk.positions.get(sym)
-        # 单币波动率封顶：用信号所在市场（多=现货、空=永续）最近已收盘 K 线算 m，与回测第 i 根用 m_{i-1} 一致
+        # 单币波动率封顶：用信号所在市场（perp 模式=永续；split 模式 多=现货、空=永续）最近已收盘 K 线算 m，与回测第 i 根用 m_{i-1} 一致
         nvm = float(name_vol_mult(src["close"].to_numpy(), nv_t, nv_l, BARS_PER_YEAR_MS / INTERVAL_MS[st["interval"]])[-1]) if nv_t > 0 else 1.0
         row["name_vol_mult"] = nvm
         z = size(side=side, equity=eq, price=px, atr=row["atr"], max_risk=rk["max_risk_per_trade"] * nvm,
@@ -427,7 +552,7 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
                 entry_equity=_equity_near(led, p.entry_time, bk.starting),
                 max_risk=cfg["_pv_base_risk"]["max_risk_per_trade"], max_weight=cfg["_pv_base_risk"]["max_weight_per_name"])
     return {"generated_at": iso(utcnow()), "generated_at_la": la(utcnow()), "generated_at_sh": sh(utcnow()),
-            "venue": venue, "equity": eq, "short_breaker": sb, "btc_regime": rg, "port_vol_k": cfg["_pv_k"],
+            "venue": venue, "bot": bot_of(cfg), "exec_market": xm, "interval": st["interval"], "equity": eq, "short_breaker": sb, "btc_regime": rg, "port_vol_k": cfg["_pv_k"],
             "rows": rows, "errors": errs}
 
 
@@ -441,8 +566,8 @@ def _equity_near(ledger: list[dict], when: str, fallback: float) -> float:
     return float(ledger[0].get("equity_usdt") or fallback)
 
 
-def _log_order(**kw):
-    book().log_order(**kw)
+def _log_order(cfg=None, **kw):
+    book(cfg).log_order(**kw)
 
 
 def _trader(cfg):
@@ -477,25 +602,26 @@ def block_active(bk, sym: str, row: dict) -> bool:
 
 def _route(cfg, sym, market, action, qty, price):
     """纸面执行之外，若实盘闸门全部通过才会发单；否则只记录被拦截原因。"""
-    mode = "live" if S.live_armed(cfg) else "paper"
+    # 附加机器人只做纸面：同一交易所账户里两套策略的仓位会互相抵消，实盘只允许主策略
+    mode = "live" if S.live_armed(cfg) and bot_of(cfg) == "main" else "paper"
     if mode == "paper":
-        _log_order(mode="paper", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
+        _log_order(cfg, mode="paper", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
                    ref_price=price, status="paper_filled", detail="纸面成交")
         return "paper_filled"
     ok, reasons = guard.check(cfg, cfg["venue"])
     if not ok:
-        _log_order(mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
+        _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
                    ref_price=price, status="blocked", detail="；".join(reasons))
         return "blocked"
     try:
         tr = _trader(cfg)
         spec = get_client(cfg["venue"]).perp_spec(sym) if market == "perp" else None
         res = tr.place_order(cfg, sym, market, action, qty, price, spec)
-        _log_order(mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
+        _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
                    ref_price=price, status="sent", detail=str(res)[:300])
         return "sent"
     except Exception as e:  # noqa: BLE001
-        _log_order(mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
+        _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
                    ref_price=price, status="error", detail=str(e)[:300])
         return "error"
 
@@ -508,6 +634,7 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
         venue, st, rk = cfg["venue"], cfg["strategy"], cfg["risk"]
         sig = compute_signals(cfg, with_quotes=False)
         events, errors = [], dict(sig["errors"])
+        events_f: list[str] = []
         rows = {r["symbol"]: r for r in sig["rows"] if not r.get("error")}
         # 1) 用最新公共价格给持仓计价
         prices = {}
@@ -518,6 +645,8 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
                 bk.mark(s, px, iso(q.ts), q.data_source)
             except MarketDataError as e:
                 errors[s] = f"报价失败：{e}"
+        # 1b) 永续资金费（官方已结算费率；纸面账本记一笔 funding 流水）
+        events_f = accrue_funding(cfg, bk)
         # 2) 离场：信号改变 / 触及止损
         for s, p in list(bk.positions.items()):
             if s not in prices:
@@ -557,7 +686,7 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
             except MarketDataError as e:
                 errors[s] = f"报价失败：{e}"
                 continue
-            # 止损所用 ATR 必须来自该市场自己的 K 线（做多=现货，做空=永续）
+            # 止损所用 ATR 必须来自该市场自己的 K 线（perp 模式=永续；split 模式 做多=现货、做空=永续）
             if r["signal_market"] != r["market"]:
                 errors[s] = f"{r['market']} K 线不可用，跳过入场"
                 continue
@@ -576,7 +705,7 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
                     stop=z.stop_price, signal_bar=r["as_of"], reason=f"{r['advice']}信号（{st['rule_id']}）", venue=venue,
                     data_source=q.data_source, price_time=iso(q.ts))
             _route(cfg, s, r["market"], "open_long" if r["side"] == "long" else "open_short", qty, px)
-            events.append(f"{s} 开{('多·现货' if r['side'] == 'long' else '空·永续')} {qty:.6g} @ {px:g}，止损 {z.stop_price:.6g}")
+            events.append(f"{s} 开{('多' if r['side'] == 'long' else '空')}·{MARKET_CN.get(r['market'], r['market'])} {qty:.6g} @ {px:g}，止损 {z.stop_price:.6g}")
         opened = {s for s in want if s in bk.positions and alloc.get(s, 0) >= 1.0}
         # 4) 每根新收盘 K 线调仓一次（rebalance_band；公式与回测第 2c 步相同，见 qtw/rebalance.py）
         events += _rebalance(cfg, bk, rows, opened, errors)
@@ -589,10 +718,63 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
             signal_log.record([r for r in sig["rows"] if not r.get("error")], acts, venue, bk.conn)
         except Exception as e:  # noqa: BLE001 — 日志失败不影响交易
             log.warning("信号日志写入失败：%s", e)
+        events += events_f
         snap = bk.snapshot(note or ("; ".join(events)[:240] if events else "无变化"))
         export_paper_csv(cfg)
-        return {"time": snap["time"], "time_la": la(utcnow()), "time_sh": sh(utcnow()), "events": events, "errors": errors, "snapshot": snap}
+        return {"bot": bot_of(cfg), "time": snap["time"], "time_la": la(utcnow()), "time_sh": sh(utcnow()), "events": events, "errors": errors, "snapshot": snap}
 
+
+
+FUNDING_TTL_SEC = 300
+_FUNDING_CACHE: dict = {}  # (venue, symbol) -> (fetched_at, [(ts_ms, rate)])
+
+
+def _funding_history(venue: str, sym: str) -> list[tuple[int, float]]:
+    import time
+    k = (venue, sym)
+    hit = _FUNDING_CACHE.get(k)
+    if hit and time.time() - hit[0] < FUNDING_TTL_SEC:
+        return hit[1]
+    try:
+        h = get_client(venue).funding_history(sym, 100)
+    except MarketDataError:
+        raise
+    except Exception as e:  # noqa: BLE001 — 网络 / 格式错误统一当作行情错误（不记资金费，不编造）
+        raise MarketDataError(str(e)) from e
+    _FUNDING_CACHE[k] = (time.time(), h)
+    return h
+
+
+def _ms(t: str) -> int:
+    try:
+        return int(pd.Timestamp(t).timestamp() * 1000) if t else 0
+    except (ValueError, TypeError):
+        return 0
+
+
+def accrue_funding(cfg: dict, bk, now_ms: int | None = None) -> list[str]:
+    """CYCLE_LOCK 已持有。给每个永续纸面持仓补记入场之后、尚未记账的官方资金费结算。
+    realtime.funding = False 关闭；拿不到费率就跳过（下个周期再补），绝不编造费率。"""
+    if not (cfg.get("realtime") or {}).get("funding", True):
+        return []
+    now_ms = int(utcnow().timestamp() * 1000) if now_ms is None else int(now_ms)
+    events = []
+    for s, p in list(bk.positions.items()):
+        if p.market != "perp":
+            continue
+        since = max(_ms(p.entry_time), _ms(bk.last_funding_time(s, p.entry_time)))
+        try:
+            hist = _funding_history(cfg["venue"], s)
+        except MarketDataError as e:
+            log.warning("资金费率获取失败 %s：%s", s, e)
+            continue
+        for ts, rate in hist:
+            if ts <= since or ts > now_ms or s not in bk.positions:
+                continue
+            when = iso(pd.Timestamp(ts, unit="ms", tz="UTC").to_pydatetime())
+            amt = bk.funding(s, rate, when, cfg["venue"], data_source=f"{cfg['venue']}_public_funding_rate")
+            events.append(f"{s} 资金费 {amt:+.4f} USDT（费率 {rate * 100:+.4f}%，结算 {when}）")
+    return events
 
 
 def _rebalance(cfg, bk, rows: dict, opened: set, errors: dict) -> list[str]:
@@ -742,6 +924,16 @@ def kill_switch(cfg: dict | None = None) -> dict:
     cfg = S.update({"worker": {"enabled": False}, "live": {"mode": "paper", "live_enabled": False, "confirm_phrase": ""}})
     from . import worker
     worker.stop()
+    events = []
+    for bid in S.bot_ids(cfg, enabled_only=False):
+        if bid != "main" and not bot_db_path(bid).exists():
+            continue
+        events += _kill_one(S.bot_cfg(cfg, bid))
+    return {"time": iso(utcnow()), "events": events}
+
+
+def _kill_one(cfg: dict) -> list[str]:
+    tag = "" if bot_of(cfg) == "main" else f"[{bot_of(cfg)}] "
     with CYCLE_LOCK:
         bk = book(cfg)
         events = []
@@ -753,10 +945,10 @@ def kill_switch(cfg: dict | None = None) -> dict:
                 # 拿不到新报价时使用该持仓最后一次真实公共标记价（明确标注时间），不编造价格
                 px, kind, src, pt = p.mark_price, f"last_real_mark@{p.mark_time}", p.mark_source, p.mark_time
             pnl = bk.close(s, px, kind, "紧急停止(Kill Switch)", cfg["venue"], data_source=src, price_time=pt)
-            events.append(f"{s} 已平仓 @ {px:g}（{kind}），盈亏 {pnl:+.2f}")
+            events.append(f"{tag}{s} 已平仓 @ {px:g}（{kind}），盈亏 {pnl:+.2f}")
         bk.snapshot("Kill Switch：全部平仓并停止自动交易")
         export_paper_csv(cfg)
-    return {"time": iso(utcnow()), "events": events}
+    return events
 
 
 def export_paper_csv(cfg: dict) -> list[str]:
@@ -772,9 +964,10 @@ def export_paper_csv(cfg: dict) -> list[str]:
                          "notional_usdt": p.qty * p.mark_price,
                          "weight": p.qty * p.mark_price / bk.equity() if bk.equity() else 0,
                          "unrealized_pnl_usdt": p.upnl()})
-    for name, rows in (("paper_positions.csv", pos_rows), ("paper_fills.csv", bk.fills()),
-                       ("paper_trades.csv", bk.trade_records()), ("paper_ledger.csv", bk.ledger()),
-                       ("paper_orders.csv", bk.orders(100000)[::-1])):
+    pre = "paper_" if bot_of(cfg) == "main" else f"bot_{bot_of(cfg)}_"
+    for name, rows in ((f"{pre}positions.csv", pos_rows), (f"{pre}fills.csv", bk.fills()),
+                       (f"{pre}trades.csv", bk.trade_records()), (f"{pre}ledger.csv", bk.ledger()),
+                       (f"{pre}orders.csv", bk.orders(100000)[::-1])):
         path = OUTPUT_DIR / name
         cols = list(rows[0].keys()) if rows else ["empty"]
         with path.open("w", encoding="utf-8", newline="") as f:

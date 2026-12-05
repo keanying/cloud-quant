@@ -39,7 +39,7 @@ function hydrateIcons(root = document) {
   });
 }
 const NAV = [
-  ["dashboard", "home", "总览", "总览"], ["signals", "signals", "信号", "信号 / 进出场"], ["backtest", "backtest", "回测", "回测"], ["positions", "positions", "持仓", "持仓"],
+  ["dashboard", "home", "总览", "总览"], ["autotrade", "play", "自动交易", "量化自动交易 · 全天多空（新页面）"], ["signals", "signals", "信号", "信号 / 进出场"], ["backtest", "backtest", "回测", "回测"], ["positions", "positions", "持仓", "持仓"],
   ["trades", "trades", "成交", "成交"], ["risk", "risk", "风控", "风控 / 自动交易"], ["settings", "settings", "设置", "行情源 / API / 实盘"], ["help", "help", "帮助", "帮助"],
 ];
 const COIN = { BTC: "#f7931a", ETH: "#627eea", BNB: "#e0a800", SOL: "linear-gradient(135deg,#9945ff,#14f195)", XRP: "#23292f", ADA: "#0033ad", DOGE: "#c2a633", AVAX: "#e84142", LTC: "#345d9d", LINK: "#2a5ada", TRX: "#d8222a", DOT: "#e6007a" };
@@ -374,7 +374,7 @@ const infoTip = (html, label = "说明") => `<span class="info" tabindex="0" rol
 /* ---------- 外壳 ---------- */
 function renderNav() {
   $("#sidebar").innerHTML = NAV.map(([id, icon, label, tip]) => `<button class="nav-item ${S.page === id ? "active" : ""}" data-go="${id}" aria-label="${label}" ${S.page === id ? 'aria-current="page"' : ""}>${ic(icon)}<span class="tip">${tip || label}</span></button>`).join("");
-  $("#sidebar").querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => (location.hash = "#/" + b.dataset.go)));
+  $("#sidebar").querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => (b.dataset.go === "autotrade" ? (location.href = "/autotrade") : (location.hash = "#/" + b.dataset.go))));
 }
 function greet() {
   const h = PT.hour();

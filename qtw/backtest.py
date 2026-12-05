@@ -1,9 +1,9 @@
 """组合回测：交易所真实公共历史 K 线（现货 + USDT 永续）+ dual_ma 信号 + 风控仓位。
 
 数据：data = {"spot": {symbol: df}, "perp": {symbol: df}}，均为官方公共 REST 拉取的已收盘 K 线。
-  * 做多仓位的入场 / 止损 / 离场 / 计价全部用**现货** OHLC 与现货 ATR；
-  * 做空仓位全部用**永续** OHLC 与永续 ATR；绝不拿现货价格代替永续价格。
-  * 信号 = strategy.combine(现货信号, 永续信号)。
+  * strategy.exec_market = "perp"（默认）：多空都用**永续** OHLC 与永续 ATR，信号只看永续；
+  * "split"（旧版）：做多用**现货** OHLC 与现货 ATR，做空用**永续**，信号 = strategy.combine(现货信号, 永续信号)；
+  * 绝不拿现货价格代替永续价格。
 时间约定（无前视）：
   * 第 i-1 根收盘后的信号/ATR/权益 → 第 i 根开盘价成交；
   * 止损在第 i 根盘中按最高/最低价检查（跳空则按开盘价成交）；
@@ -22,7 +22,7 @@ import pandas as pd
 from . import rebalance as RB
 from .risk import scale_to_room, size
 from .settings import taker_rate
-from .strategy import btc_regime_blocks_long, combine, name_vol_mult, port_vol_factor, indicators, market_of, side_of, trend_ok, chop_ok
+from .strategy import btc_regime_blocks_long, exec_market, exec_signal, name_vol_mult, port_vol_factor, indicators, market_of, side_of, trend_ok, chop_ok
 
 BARS_PER_YEAR = {"15m": 35040, "1h": 8760, "4h": 2190, "1d": 365}
 
@@ -111,14 +111,15 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
     nv_t, nv_l = float(st.get("name_vol_target", 0) or 0), int(st.get("name_vol_lookback", 120) or 120)
     NVM = {m: {s: name_vol_mult(PX[m]["close"][s], nv_t, nv_l, BARS_PER_YEAR.get(st["interval"], 2190)) for s in syms} for m in ("spot", "perp")}
     SB = short_breaker(data, cfg)["mask"] if st.get("short_breaker_bars") and rk["allow_perp_short"] else {}
-    SIG = {s: combine(PX["spot"]["signal"][s], PX["perp"]["signal"][s]) for s in syms}
+    xm = exec_market(st)  # perp：多空都在永续，信号只看永续；split：多=现货、空=永续，信号 = combine
+    SIG = {s: exec_signal(PX["spot"]["signal"][s], PX["perp"]["signal"][s], xm) for s in syms}
     # 可选 BTC 熊市体制过滤：BTC 现货收盘 < SMA_N（上一根）时不新开多单（不平已有仓）。BTCUSDT 不在数据里则不生效
     rg_n = int(st.get("btc_regime_ma", 0) or 0)
     RGL = np.zeros(len(idx), dtype=bool)
     if rg_n and "BTCUSDT" in spot_d:
         b = spot_d["BTCUSDT"].sort_values("open_time").set_index("open_time")
         RGL = btc_regime_blocks_long(b["close"], rg_n).reindex(idx).fillna(False).to_numpy(dtype=bool)
-    MK = {"long": "spot", "short": "perp"}
+    MK = {"long": "perp", "short": "perp"} if xm == "perp" else {"long": "spot", "short": "perp"}
     # 可选组合波动率目标（默认关闭，port_vol_target = 0）：每根开盘前用最近 port_vol_lookback 根收盘权益的年化波动 σ
     # 算 k = min(1, 目标/σ)，新开仓与调仓的单笔风险上限、单币权重上限都 × k（总敞口上限不变）。
     pv_t, pv_l = float(st.get("port_vol_target", 0) or 0), int(st.get("port_vol_lookback", 180) or 180)
@@ -210,10 +211,10 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
                 continue
             px = P(side_of(sg), "open", s)[i]
             qty = notional / px
-            f = notional * FEE[market_of(sg)]
+            f = notional * FEE[MK[side_of(sg)]]
             realized -= f
             tgt = float(px) + (1 if sg > 0 else -1) * tp_r * abs(float(px) - z.stop_price) if tp_r > 0 else float("nan")
-            pos[s] = Trade(s, market_of(sg), side_of(sg), when, float(px), qty, notional, z.stop_price, tgt, fees_usdt=f)
+            pos[s] = Trade(s, MK[side_of(sg)], side_of(sg), when, float(px), qty, notional, z.stop_price, tgt, fees_usdt=f)
             entry_i[s] = i
         # 2b) 可选：浮盈加仓（默认关闭，pyramid_r = 0）。前一根收盘浮盈 ≥ k×R（R = |入场价 − 止损|）
         #     时在本根开盘加仓一次：名义 = min(f × 原名义, 单币权重余量, 总敞口余量)；入场价改为加权均价，止损不动。
@@ -342,12 +343,15 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
         "take_profit_exits": sum(1 for t in closed if t.exit_reason == "止盈"),
         "avg_gross_exposure_pct": float((ec["gross_exposure"] / ec["equity"]).mean()),
         "benchmark": f"{btc} 现货买入持有", "benchmark_return": bh,
-        "signal_rule": "combine(spot_sma, perp_sma): 现货多且永续不空→现货多；永续空且现货不多→永续空；冲突→空仓",
-        "long_prices": "spot OHLC", "short_prices": "perp (USDT 永续) OHLC",
+        "exec_market": xm,
+        "signal_rule": ("perp_sma：多空都只看 USDT 永续自己的已收盘 K 线" if xm == "perp" else
+                        "combine(spot_sma, perp_sma): 现货多且永续不空→现货多；永续空且现货不多→永续空；冲突→空仓"),
+        "long_prices": "perp (USDT 永续) OHLC" if xm == "perp" else "spot OHLC", "short_prices": "perp (USDT 永续) OHLC",
+        "funding": "未计入（纸面引擎按官方资金费率记账；回测未计）",
         "excluded_symbols": " ".join(excluded),
         "spot_signal_long_bars": int(sum((PX["spot"]["signal"][s][warm:] == 1).sum() for s in syms)),
         "perp_signal_short_bars": int(sum((PX["perp"]["signal"][s][warm:] == -1).sum() for s in syms)),
-        "conflict_flat_bars": int(sum(((PX["spot"]["signal"][s][warm:] == 1) & (PX["perp"]["signal"][s][warm:] == -1)).sum() for s in syms)),
+        "conflict_flat_bars": int(sum(((PX["spot"]["signal"][s][warm:] == 1) & (PX["perp"]["signal"][s][warm:] == -1)).sum() for s in syms)) if xm == "split" else 0,
         "fee_bps": round(FEE["spot"] * 10_000, 4), "spot_taker_bps": round(FEE["spot"] * 10_000, 4), "perp_taker_bps": round(FEE["perp"] * 10_000, 4), "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"],
         "atr_stop_mult": st["atr_stop_mult"], "confirm_bars": st.get("confirm_bars", 1), "trend_ma": st.get("trend_ma", 0), "short_breaker_bars": st.get("short_breaker_bars", 0), "tp_r": tp_r, "tp_reentry": tp_re, "rebalance_band": rb_band, "rebalance_mode": rb_mode, "port_vol_target": pv_t, "port_vol_lookback": pv_l, "name_vol_target": nv_t, "name_vol_lookback": nv_l, "chop_n": int(st.get("chop_n", 0) or 0), "chop_max": float(st.get("chop_max", 50) or 50),
         "resizes": int(sum(t.resizes for t in closed + open_trades)), "max_risk_per_trade": rk["max_risk_per_trade"],

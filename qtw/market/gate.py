@@ -74,6 +74,13 @@ class GatePublic:
             raise MarketDataError(f"Gate 无 {symbol} 永续标记价")
         return self._q(Quote(symbol, "perp", float(d["mark_price"]), "mark", now, self.venue))
 
+    def funding_history(self, symbol: str, limit: int = 100) -> list[tuple[int, float]]:
+        """官方资金费率历史 [(结算时间 ms, 费率), ...]，时间升序。"""
+        d = self.http.get("/futures/usdt/funding_rate", {"contract": pair(symbol), "limit": min(1000, int(limit))})
+        if not isinstance(d, list):
+            raise MarketDataError(f"Gate 资金费率返回格式异常: {str(d)[:120]}")
+        return sorted((int(r["t"]) * 1000, float(r["r"])) for r in d if "t" in r and "r" in r)
+
     def perp_spec(self, symbol: str) -> dict:
         d = self.http.get(f"/futures/usdt/contracts/{pair(symbol)}")
         return {"ct_val": float(d["quanto_multiplier"]), "lot_sz": 1.0, "min_sz": float(d.get("order_size_min", 1))}

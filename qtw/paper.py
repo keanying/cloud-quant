@@ -265,6 +265,33 @@ class PaperBook:
             self._save(c)
             return {"action": action, "qty": abs(dq), "fee": fee, "pnl": g - fee}
 
+    def funding(self, symbol: str, rate: float, funding_time: str, venue: str, data_source: str = "",
+                mode: str = "paper") -> float:
+        """永续资金费结算（交易所官方资金费率）：金额 = −方向 × 数量 × 标记价 × 费率。
+        正费率时多头付、空头收。标记价用该持仓最近一次真实公共标记价；不编造价格。返回入账金额（收为正）。"""
+        with _LOCK, db.tx(self.conn) as c:
+            p = self.positions[symbol]
+            notional = p.qty * p.mark_price
+            amt = -p.direction * notional * float(rate)
+            self.realized += amt
+            _ins(c, "paper_fills", dict(time=iso(utcnow()), symbol=symbol, market=p.market,
+                                        side="receive" if amt >= 0 else "pay", action="funding", qty=p.qty,
+                                        price=p.mark_price, price_kind="mark", notional_usdt=notional, fee_usdt=0.0,
+                                        realized_pnl_usdt=amt, reason=f"资金费 {float(rate) * 100:+.4f}%", mode=mode,
+                                        venue=venue, data_source=data_source, price_time=funding_time))
+            self._save(c)
+            return amt
+
+    def last_funding_time(self, symbol: str, since: str) -> str:
+        """该标的在 since（通常是本仓入场时间）之后最近一次已记账资金费的结算时间（UTC ISO）；没有则空串。"""
+        r = self._q("SELECT price_time FROM paper_fills WHERE symbol=? AND action='funding' AND time>=? "
+                    "ORDER BY fill_id DESC LIMIT 1", (symbol, since or ""))
+        return r[0]["price_time"] if r else ""
+
+    def funding_total(self) -> float:
+        r = self._q("SELECT COALESCE(SUM(realized_pnl_usdt),0) AS v FROM paper_fills WHERE action='funding'")
+        return float(r[0]["v"]) if r else 0.0
+
     def snapshot(self, note: str = "") -> dict:
         with _LOCK, db.tx(self.conn) as c:
             eq = self.equity()
@@ -309,7 +336,7 @@ class PaperBook:
             exit_px = float(cl["price"]) if cl and px_ok(cl.get("price")) else None
             fee = float((op or {}).get("fee_usdt") or 0) + float((cl or {}).get("fee_usdt") or 0)
             fee += sum(float(a.get("fee_usdt") or 0) for a in adj)
-            adj_real = sum(float(a.get("realized_pnl_usdt") or 0) for a in adj)  # 调仓腿：减仓盈亏 − 手续费 / 加仓 − 手续费
+            adj_real = sum(float(a.get("realized_pnl_usdt") or 0) for a in adj)  # 调仓腿 / 资金费：减仓盈亏 − 手续费 / 加仓 − 手续费 / ±资金费
             pnl = pct = mark = None
             mark_src = mark_time = ""
             if cl is not None:
@@ -336,7 +363,8 @@ class PaperBook:
                 "mode": (cl or op or {}).get("mode") or "paper",
                 "venue": (cl or op or {}).get("venue") or "",
                 "mark_price": mark, "mark_source": mark_src, "mark_time": mark_time,
-                "resizes": len(adj),
+                "resizes": sum(1 for a in adj if a.get("action") in ("add", "reduce")),
+                "funding_usdt": sum(float(a.get("realized_pnl_usdt") or 0) for a in adj if a.get("action") == "funding"),
             }
 
         pending: dict[str, list] = {}
@@ -345,7 +373,7 @@ class PaperBook:
         for f in self.fills():
             if f["action"] == "open":
                 pending.setdefault(f["symbol"], []).append(f)
-            elif f["action"] in ("add", "reduce"):
+            elif f["action"] in ("add", "reduce", "funding"):
                 stack = pending.get(f["symbol"]) or []
                 if stack:
                     adjs.setdefault(int(stack[-1]["fill_id"]), []).append(f)

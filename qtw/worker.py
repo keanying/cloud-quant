@@ -66,15 +66,25 @@ def _loop():
     from .engine import run_cycle
     while not _stop.is_set():
         cfg = S.load()
-        try:
-            res = run_cycle(cfg, note="")
-            _state.update(last_result=res, last_error="")
-        except Exception as e:  # noqa: BLE001
-            log.exception("cycle failed")
-            _state["last_error"] = str(e)[:300]
+        ids = S.bot_ids(cfg)
+        bots = _state.setdefault("bots", {})
+        for bid in ids:  # 主策略 + 已启用的附加机器人，各自独立账本，串行运行（共用 CYCLE_LOCK）
+            try:
+                res = run_cycle(S.bot_cfg(cfg, bid), note="")
+                if bid == "main":
+                    _state.update(last_result=res, last_error="")
+                bots[bid] = {"last_run": iso(utcnow()), "last_error": "", "events": (res or {}).get("events", [])[-10:]}
+            except Exception as e:  # noqa: BLE001
+                log.exception("cycle failed (%s)", bid)
+                if bid == "main":
+                    _state["last_error"] = str(e)[:300]
+                bots[bid] = {"last_run": iso(utcnow()), "last_error": str(e)[:300], "events": []}
+        for k in [k for k in bots if k not in ids]:
+            bots.pop(k)
         now = utcnow()
         _state.update(last_run=iso(now), last_run_la=la(now), last_run_sh=sh(now))
-        wait = _next_wait(cfg["worker"]["interval_sec"], cfg.get("strategy", {}).get("interval", ""))
+        # 任一机器人的 K 线先收盘就先醒（4h 主策略 + 1h 短周期 → 每小时整点 + 5 秒）
+        wait = min(_next_wait(cfg["worker"]["interval_sec"], S.bot_cfg(cfg, b)["strategy"].get("interval", "")) for b in ids)
         _state["next_run"] = time.time() + wait
         _wait_next(wait)
     _state["running"] = False
