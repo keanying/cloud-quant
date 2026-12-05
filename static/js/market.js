@@ -2,14 +2,23 @@
 (() => {
   "use strict";
   const { tip, $, $$, esc, fin, f2, fp, pct, sgn, spct, ud, shT, coin, symCell, sideTag, stateTag, MKT, S } = Q;
-  let chart = null, cs = null, lastBar = 0, loadedKey = "";
+  let chart = null, cs = null, lastBar = 0, loadedKey = "", liveAt = 0;
+  const IVS = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 
-  const sel = () => S.marketSym || (S.at && S.at.symbols[0]) || "BTCUSDT";
+  /** 当前机器人的币种：信号行 → 机器人自己的列表 → 全局列表，再加上手里还拿着的币。 */
+  function symbols() {
+    const sg = S.sig[S.bot] || {}, b = Q.bot() || {};
+    const base = (sg.rows && sg.rows.length) ? sg.rows.map((r) => r.symbol) : (b.symbols && b.symbols.length ? b.symbols : (S.at ? S.at.symbols : []));
+    return [...new Set([...base, ...(b.positions || []).map((p) => p.symbol)])];
+  }
+  const sel = () => { const l = symbols(); return l.includes(S.marketSym) ? S.marketSym : l[0] || "BTCUSDT"; };
   const mkt = () => S.marketMkt || "perp";
+  const stratIv = () => (Q.bot() || {}).interval || "4h";
+  const iv = () => (S.marketIv && S.marketIv[S.bot]) || stratIv();
 
   function list() {
     const sg = S.sig[S.bot] || {}, rows = sg.rows || [];
-    const syms = rows.length ? rows.map((r) => r.symbol) : (S.at ? S.at.symbols : []);
+    const syms = symbols();
     return Q.head("币种", "点一个币，右边显示它的 K 线") + `<div class="scroll"><table class="tbl"><thead><tr><th>币种</th><th class="r">价格</th><th>判断</th></tr></thead><tbody>
       ${syms.map((s) => { const r = rows.find((x) => x.symbol === s) || {}; const q = Q.px(s, "perp");
         return `<tr class="click ${s === sel() ? "sel" : ""}" data-sym="${esc(s)}" tabindex="0"><td>${symCell(s)}</td><td class="r num" data-px="${esc(s)}:perp">${q ? fp(q.price, 7) : fp(r.perp_close)}</td>
@@ -55,14 +64,14 @@
   }
 
   async function loadChart(el, force = false) {
-    const key = `${S.bot}|${sel()}|${mkt()}`;
+    const key = `${S.bot}|${sel()}|${mkt()}|${iv()}`;
     if (!force && key === loadedKey && chart) return;
     loadedKey = key;
     const box = $("#mChart", el);
     $("#mHead", el).innerHTML = head();
     bindHead(el);
     let d;
-    try { d = await Q.api(`/api/candles?symbol=${encodeURIComponent(sel())}&market=${mkt()}&bars=400&${Q.botQ()}`); }
+    try { d = await Q.api(`/api/candles?symbol=${encodeURIComponent(sel())}&market=${mkt()}&bars=400&interval=${iv()}&${Q.botQ()}`); }
     catch (e) { box.innerHTML = `<div class="ph">K 线获取失败：${esc(e.message)}</div>`; chart = null; return; }
     if (loadedKey !== key) return;
     box.innerHTML = "";
@@ -82,7 +91,7 @@
     }
     chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, d.candles.length - 160), to: d.candles.length + 3 });
     $("#mSrc", el).innerHTML = `${esc((d.venue || "").toUpperCase())} · ${esc(MKT[d.market])} · ${esc(d.interval)} ${tip("K 线", [["数据来源", esc(d.data_source || "—")], ["拉取于", shT(d.fetched_at, "short")],
-      d.kind === "taker_flow" ? "箭头 = 主动量信号变化（多 / 空 / 平）" : `线：SMA${d.fast_ma} 快线（浅绿）、SMA${d.slow_ma} 慢线（黑）${d.trend_ma ? `、SMA${d.trend_ma} 趋势线（金色虚线）` : ""}`,
+      d.interval !== d.strategy_interval ? `这个周期只看 K 线；均线和信号只画在策略周期 ${esc(d.strategy_interval)} 上（★）` : d.kind === "taker_flow" ? "箭头 = 主动量信号变化（多 / 空 / 平）" : `线：SMA${d.fast_ma} 快线（浅绿）、SMA${d.slow_ma} 慢线（黑）${d.trend_ma ? `、SMA${d.trend_ma} 趋势线（金色虚线）` : ""}`,
       "最后一根随官方推送实时更新", "虚线 = 入场价，红线 = 止损，绿线 = 止盈"])}`;
   }
 
@@ -92,11 +101,13 @@
       <span class="sym" style="font-size:1.25rem">${coin(sel(), "lg")}${esc(Q.base(sel()))}<span class="muted2" style="font-weight:400;font-size:.9rem">/USDT</span></span>
       <span class="num" style="font-size:1.5rem;font-weight:600" data-px="${esc(sel())}:${mkt()}">${q ? fp(q.price, 7) : "—"}</span>
 
-      <div class="seg soft" role="group" aria-label="市场" style="margin-left:auto">${["perp", "spot"].map((m) => `<button type="button" data-mkt="${m}" aria-pressed="${m === mkt()}">${MKT[m]}</button>`).join("")}</div>
+      <div class="seg soft" role="group" aria-label="K 线周期" style="margin-left:auto">${IVS.map((v) => `<button type="button" data-iv="${v}" aria-pressed="${v === iv()}" title="${v === stratIv() ? "策略用的周期（显示均线和信号）" : "只看 K 线"}">${v}${v === stratIv() ? "<small> ★</small>" : ""}</button>`).join("")}</div>
+      <div class="seg soft" role="group" aria-label="市场">${["perp", "spot"].map((m) => `<button type="button" data-mkt="${m}" aria-pressed="${m === mkt()}">${MKT[m]}</button>`).join("")}</div>
       <button class="btn line sm" id="mReload">刷新</button></div>`;
   }
   function bindHead(el) {
     $$("[data-mkt]", el).forEach((b) => (b.onclick = () => { S.marketMkt = b.dataset.mkt; loadChart(el, true); }));
+    $$("[data-iv]", el).forEach((b) => (b.onclick = () => { S.marketIv = { ...(S.marketIv || {}), [S.bot]: b.dataset.iv }; loadChart(el, true); }));
     const r = $("#mReload", el); if (r) r.onclick = () => loadChart(el, true);
   }
 
@@ -124,12 +135,23 @@
       if (b && (b.enabled || b.id === "main")) { await Q.signals(b.id); paint(el); }
       else { $("#mDetail", el).innerHTML = Q.head("系统判断") + '<div class="empty">这个机器人还没打开，打开后才会判断</div>'; }
     },
-    async refresh(el) { const b = Q.bot(); if (b && (b.enabled || b.id === "main")) await Q.signals(b.id); paint(el); },
+    async refresh(el) {
+      const b = Q.bot(); if (b && (b.enabled || b.id === "main")) await Q.signals(b.id); paint(el);
+      // 这个周期没有实时推送时，定时补上刚收盘的 K 线（不重建图表，缩放位置不变）
+      if (cs && Date.now() - liveAt > 20000) {
+        const key = loadedKey;
+        try {
+          const d = await Q.api(`/api/candles?symbol=${encodeURIComponent(sel())}&market=${mkt()}&bars=60&interval=${iv()}&${Q.botQ()}`);
+          if (key !== loadedKey || !cs) return;
+          d.candles.filter((c) => c.time >= lastBar).forEach((c) => { try { cs.update(c); lastBar = c.time; } catch (_) { /* 忽略 */ } });
+        } catch (_) { /* 下次再试 */ }
+      }
+    },
     tick(el, live) {
       Q.paintPx(el);
       if (!cs || mkt() !== "perp" && mkt() !== "spot") return;
-      const b = Q.bot(); const f = live && live.forming && live.forming[`${b ? b.interval : ""}:${sel()}:${mkt()}`];
-      if (f && f.time >= lastBar && [f.open, f.high, f.low, f.close].every(fin)) { try { cs.update({ time: f.time, open: f.open, high: f.high, low: f.low, close: f.close }); lastBar = f.time; } catch (_) { /* 时间回退时忽略 */ } }
+      const f = live && live.forming && live.forming[`${iv()}:${sel()}:${mkt()}`];
+      if (f && f.time >= lastBar && [f.open, f.high, f.low, f.close].every(fin)) { try { cs.update({ time: f.time, open: f.open, high: f.high, low: f.low, close: f.close }); lastBar = f.time; liveAt = Date.now(); } catch (_) { /* 时间回退时忽略 */ } }
     },
     destroy() { chart = null; cs = null; },
   };

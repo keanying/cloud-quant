@@ -480,11 +480,28 @@ def _signal_cycle_meta(cfg: dict, sig: dict) -> dict:
 
 
 @app.get("/api/candles")
-def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = ""):
+def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = "", interval: str = ""):
+    """K 线。interval 为空 = 机器人的策略周期（带均线和信号标记）；
+    选别的周期时只返回真实 K 线，不画均线和信号（信号只在策略周期上计算）。"""
     cfg = _cfg(bot)
     st = cfg["strategy"]
     if market not in ("spot", "perp"):
         raise HTTPException(400, "market 只能是 spot 或 perp")
+    from .market.base import INTERVAL_MS
+    iv = interval or st["interval"]
+    if iv not in INTERVAL_MS:
+        raise HTTPException(400, f"interval 只能是 {' / '.join(INTERVAL_MS)}")
+    if iv != st["interval"]:
+        try:
+            df = mcache.candles(cfg["venue"], symbol.upper(), iv, max(50, min(1000, bars)), market)
+        except MarketDataError as e:
+            raise HTTPException(502, f"行情获取失败：{e}") from e
+        t = ((df["open_time"] - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)).astype(int).tolist()
+        return ok({"symbol": symbol.upper(), "venue": cfg["venue"], "interval": iv, "strategy_interval": st["interval"], "market": market,
+                   "data_source": df.attrs.get("data_source"), "source_host": df.attrs.get("source_host"), "fetched_at": df.attrs.get("fetched_at"),
+                   "candles": [{"time": int(t[i]), "open": r.open, "high": r.high, "low": r.low, "close": r.close} for i, r in enumerate(df.itertuples())],
+                   "fast": [], "slow": [], "trend": [], "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": 0,
+                   "kind": st.get("kind", "dual_ma"), "flow": None, "markers": []})
     bars = max(st["slow_ma"] + 10, min(1000, bars))
     try:
         df = mcache.candles(cfg["venue"], symbol.upper(), st["interval"], bars, market)
@@ -502,7 +519,7 @@ def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = ""):
     t = ((ind["open_time"] - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)).astype(int).tolist()
     ch = ch0 if is_flow else ind["signal"].ne(ind["signal"].shift(1)) & ind["sma_slow"].notna() & ind["signal"].shift(1).notna()
     markers = [{"time": int(t[i]), "signal": int(ind["signal"].iloc[i])} for i in range(len(ind)) if ch.iloc[i] and i > 0]
-    return ok({"symbol": symbol.upper(), "venue": cfg["venue"], "interval": st["interval"], "market": market,
+    return ok({"symbol": symbol.upper(), "venue": cfg["venue"], "interval": st["interval"], "strategy_interval": st["interval"], "market": market,
                "data_source": df.attrs.get("data_source"), "source_host": df.attrs.get("source_host"),
                "fetched_at": df.attrs.get("fetched_at"),
                "candles": [{"time": int(t[i]), "open": r.open, "high": r.high, "low": r.low, "close": r.close}
@@ -583,7 +600,7 @@ def _bot_summary(cfg_all: dict, bid: str) -> dict:
     b = (cfg_all.get("bots") or {}).get(bid, {})
     enabled = True if bid == "main" else bool(b.get("enabled"))
     out = {"id": bid, "name": "主策略 4h 双均线" if bid == "main" else c.get("_bot_name", bid), "enabled": enabled,
-           "paper_only": bid != "main", "interval": st["interval"], "exec_market": st.get("exec_market", "perp"),
+           "paper_only": bid != "main", "symbols": list(c.get("symbols") or []), "interval": st["interval"], "exec_market": st.get("exec_market", "perp"),
            "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": st.get("trend_ma", 0),
            "atr_stop_mult": st["atr_stop_mult"], "btc_regime_ma": st.get("btc_regime_ma", 0),
            "btc_regime_interval": st.get("btc_regime_interval") or st["interval"], "kind": st.get("kind", "dual_ma"),
@@ -757,6 +774,28 @@ def _bt_payload(run: dict, eqdf: pd.DataFrame, trades: pd.DataFrame) -> dict:
             "equity": [{"time": int(pd.Timestamp(r.time).timestamp()), "equity": r.equity, "drawdown": r.drawdown}
                        for r in eqdf.iloc[::step].itertuples()],
             "trades": trades.to_dict("records")}
+
+
+@app.get("/api/tune")
+def tune_status(bot: str = "main"):
+    from . import tune
+    try:
+        S.bot_cfg(S.load(), bot)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    return ok(tune.status(bot))
+
+
+@app.post("/api/tune")
+def tune_start(bot: str = "main"):
+    from . import tune
+    try:
+        S.bot_cfg(S.load(), bot)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    if not tune.start(bot, "手动"):
+        raise HTTPException(409, "已有自动调参在运行，请稍后再试")
+    return ok({"started": True})
 
 
 @app.post("/api/backtest")

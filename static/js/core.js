@@ -36,7 +36,7 @@
   const STATE = {
     holding: ["已持仓", "up"], exit_pending: ["准备平仓", "warn"], entry_pending: ["准备开仓", "up"], flat: ["不持仓", "gray"],
     blocked: ["止损后观望", "warn"], trend_wait: ["等趋势确认", "gray"], regime_wait: ["BTC 走弱，暂不做多", "warn"], chop_wait: ["震荡市，暂不开仓", "gray"],
-    short_paused: ["暂停做空", "warn"], halted: ["已手动暂停", "warn"], held_outside: ["不在交易列表", "warn"],
+    short_paused: ["暂停做空", "warn"], halted: ["已手动暂停", "warn"], held_outside: ["已移出币种列表，到止损或信号变化才平", "warn"],
   };
   const sideTag = (s) => { const [l, c] = SIDE[s] || SIDE.flat; return `<span class="tag ${c}">${l}</span>`; };
   const stateTag = (s) => { const [l, c] = STATE[s] || [s || "—", "gray"]; return `<span class="tag ${c}">${esc(l)}</span>`; };
@@ -219,7 +219,7 @@
 
   /* ---------- 外壳 ---------- */
   function renderRail() {
-    $("#rail").innerHTML = NAV.map(([id, label]) => `<a href="#/${id}" ${S.page === id ? 'aria-current="page"' : ""}>${ic(id)}<span class="lb">${label}</span></a>`).join("");
+    $("#rail").innerHTML = NAV.map(([id, label]) => `<a href="#/${id}" title="${label}" aria-label="${label}" ${S.page === id ? 'aria-current="page"' : ""}>${ic(id)}</a>`).join("");
   }
   /** 顶部只有一个状态：自动交易开 / 关 + 模拟 / 实盘 + 行情是否断开。 */
   function renderPills() {

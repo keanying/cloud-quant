@@ -3,7 +3,7 @@
 (() => {
   "use strict";
   const { tip, $, $$, esc, fin, f2, pct, S } = Q;
-  let cfg = null, dirty = {}, syms = null;
+  let cfg = null, dirty = {}, syms = null, tunes = {}, poll = null;
   const opened = new Set(); // 记住哪些折叠区是展开的，重绘后保持
 
   const get = (o, path) => path.split(".").reduce((a, k) => (a == null ? a : a[k]), o);
@@ -81,6 +81,48 @@
       <div class="btns"><button class="btn danger-line sm" data-reset="${esc(id)}">重置这个机器人的账户</button></div>`)}</section>`;
   }
 
+  const pctS = (v) => (fin(v) ? `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%` : "—");
+  const ptxt = (r, labels) => Object.entries(r.params || {}).map(([k, v]) => `${labels[k] || k} ${v}`).join(" · ");
+
+  /** 自动调参：每个机器人一行（开关 + 上次结果 + 现在调一次）。 */
+  function tuneCard() {
+    const ids = ["main", ...Object.keys(cfg.bots || {})];
+    const row = (id) => {
+      const st = tunes[id] || {}, r = st.report, bb = (cfg.bots || {})[id] || {};
+      const name = id === "main" ? "主策略" : Q.botShort({ id, kind: (bb.strategy || {}).kind, name: bb.name });
+      const last = st.running ? '<span class="tag warn">正在调参…</span>' : !r ? '<span class="muted2">还没调过</span>'
+        : r.error && !r.reason ? `<span class="down">上次失败</span>` : r.applied ? `<span class="tag up">${esc(r.time_sh || "")} 已换参数</span>` : `<span class="muted2">${esc(r.time_sh || "")} 检查过，参数保持不变</span>`;
+      const t = r && r.rows ? tip(`${name} · 上次调参`, [["时间", esc(r.time_sh || "")], ["结论", esc(r.reason || "")], ["数据", esc(r.data || "")],
+        { h: `当前参数（${ptxt(r.current, r.labels)}）` }, ["训练段 / 检验段", `${pctS(r.current.train_return)} / ${pctS(r.current.test_return)}`],
+        { h: "候选参数（按训练段成绩排序，前 6 组）" }, ...r.rows.slice(0, 6).map((x) => [ptxt(x, r.labels), `训练 ${pctS(x.train_return)} · 检验 ${pctS(x.test_return)}`]),
+        r.error ? { warn: `最近一次失败：${esc(r.error)}` } : null,
+        { note: `前 ${Math.round(r.train_frac * 100)}% 是训练段（用来挑参数），后 ${Math.round((1 - r.train_frac) * 100)}% 是检验段（挑的时候没看过）。` }]) : "";
+      const on = !!val(`autotune.bots.${id}`);
+      return `<div class="it" style="flex-wrap:wrap;gap:8px 16px"><span style="display:flex;flex-direction:column;gap:2px"><b style="color:var(--ink)">${esc(name)}</b><small>${last}</small></span>
+        <div style="display:flex;gap:10px;align-items:center">${t}<button class="btn line sm" data-tune="${esc(id)}" ${st.running ? "disabled" : ""}>现在调一次</button>
+          <button class="switch" role="switch" aria-checked="${on}" aria-label="${esc(name)} 自动调参" data-sw="autotune.bots.${id}"><span></span></button></div></div>`;
+    };
+    return `<section class="card">${Q.head("自动调参", "行情在变，参数不该一直固定：定时用最近的行情试一组候选参数，确认在没参与挑选的那段行情上也更好，才自动换上", "",
+        tip("自动调参怎么做", ["1. 在当前参数附近列出一小组候选（均线 / 止损距离，或主动量的开仓线 / 一致度 / 平滑）",
+          "2. 每组都用交易所官方历史行情回测一遍", "3. 前 70% 的时间段用来挑最好的一组，后 30% 用来检验",
+          "4. 检验段也赚钱、并且比当前参数好 0.5 个百分点以上才换，否则不动",
+          { warn: "每笔最多亏、每个币最多买、总仓位、1 倍杠杆这些风控上限永远固定，不会被调。实盘开启时主策略只给建议不自动换。" },
+          { note: "反复用最近的数据挑参数很容易挑到「碰巧赚钱」的组合，所以检验段这一步不能省。" }]))}
+      <div class="list">${ids.map(row).join("")}
+        <div class="it"><span>多久调一次（小时）</span><input class="inp" style="width:110px" data-k="autotune.every_hours" type="number" min="6" max="168" value="${esc(val("autotune.every_hours") ?? 24)}"></div></div></section>`;
+  }
+
+  async function loadTunes(el) {
+    const ids = ["main", ...Object.keys(cfg.bots || {})];
+    const res = await Promise.all(ids.map((id) => Q.api(`/api/tune?bot=${encodeURIComponent(id)}`).catch(() => ({}))));
+    const justApplied = ids.some((id, i) => tunes[id] && tunes[id].running && !res[i].running && res[i].report && res[i].report.applied);
+    ids.forEach((id, i) => (tunes[id] = res[i]));
+    if (justApplied && !Object.keys(dirty).length && !syms) { cfg = await Q.api("/api/settings"); Q.toast("自动调参换了新参数，已刷新"); render(el); }
+    const box = $("#rTune", el); if (box) { box.innerHTML = tuneCard(); bind(el); }
+    clearTimeout(poll);
+    if (ids.some((id) => tunes[id] && tunes[id].running) && document.body.contains(el)) poll = setTimeout(() => loadTunes(el), 3000);
+  }
+
   function render(el) {
     const n = Object.keys(dirty).length + (syms ? 1 : 0);
     const list = syms || cfg.symbols;
@@ -99,6 +141,7 @@
           <h3 style="margin:0">运行方式</h3>
           <div class="list">${sw("realtime.tick_stops", "实时止损 / 止盈", "价格一碰到止损 / 止盈线就立刻平仓，不等 K 线收盘")}${sw("realtime.funding", "记录资金费", "永续合约每 8 小时收付一次资金费，按交易所官方费率记账")}
             <div class="it"><span>多久检查一次（秒）</span><input class="inp" style="width:110px" data-k="worker.interval_sec" type="number" min="60" value="${esc(val("worker.interval_sec"))}"></div></div>`)}</section>
+      <div id="rTune">${tuneCard()}</div>
       <div class="row">${Object.entries(cfg.bots || {}).map(([id, b]) => botCard(id, b)).join("")}</div>
       <section class="card">${Q.head("危险操作", "这两个操作都不能撤销", "", tip("危险操作", ["重置主策略账户：清空模拟持仓和成交记录，资金回到起始资金（需先关闭自动交易）", "紧急停止：关闭自动交易和实盘开关，并平掉所有机器人的全部持仓"]))}
         <div class="btns"><button class="btn danger-line" data-reset="main">重置主策略账户</button><button class="btn danger" id="rKill">紧急停止</button></div></section>
@@ -133,6 +176,12 @@
       try { cfg = await Q.api("/api/settings", { method: "PUT", body: patch }); dirty = {}; syms = null; Q.toast("已保存，下一次检查时生效"); S.sigAt = {}; await Q.refreshCore(); render(el); }
       catch (e) { Q.toast("保存失败：" + e.message, true, 8000); }
     };
+    $$("[data-tune]", el).forEach((x) => (x.onclick = async () => {
+      x.disabled = true;
+      try { await Q.api(`/api/tune?bot=${encodeURIComponent(x.dataset.tune)}`, { method: "POST" }); Q.toast("开始调参，大约需要半分钟到几分钟"); }
+      catch (e) { Q.toast(e.message, true); }
+      loadTunes(el);
+    }));
     const undo = $("#rUndo", el); if (undo) undo.onclick = () => { dirty = {}; syms = null; render(el); };
   }
 
@@ -142,6 +191,8 @@
       if (!S.at) await Q.refreshCore();
       cfg = await Q.api("/api/settings");
       render(el);
+      loadTunes(el);
     },
+    destroy() { clearTimeout(poll); },
   };
 })();

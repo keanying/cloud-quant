@@ -108,6 +108,9 @@ DEFAULTS: dict[str, Any] = {
     # 2026-12-05：实时执行。tick_stops = 每个 WS 推送价一到就检查 ATR 止损 / 止盈（不再最多等 15 秒轮询）；
     # funding = 纸面永续持仓按交易所官方资金费率历史记资金费（多头在正费率时付、空头收）
     "realtime": {"tick_stops": True, "funding": True},
+    # 2026-12-05：自动调参（qtw/tune.py，走步验证）。每 every_hours 小时在当前参数附近试一小组候选，
+    # 只有训练段最好的一组在检验段（没参与挑选的最近 30%）也更好时才换。风控上限不参与调整。默认关闭
+    "autotune": {"bots": {"main": False, "fast": False, "flow": False}, "every_hours": 24},
     # 2026-12-05：附加机器人（各自独立的纸面账本 data/bot_<id>.sqlite，与主策略不共用资金）。
     # 只在纸面运行（永不发实盘单）；参数没有经过长历史回测验证，默认关闭。strategy / risk 覆盖主配置的同名字段
     "bots": {
@@ -283,6 +286,9 @@ def validate(s: dict) -> dict:
     s["worker"]["interval_sec"] = max(60, int(s["worker"]["interval_sec"]))
     rt = s.setdefault("realtime", {})
     rt["tick_stops"], rt["funding"] = bool(rt.get("tick_stops", True)), bool(rt.get("funding", True))
+    at = s.setdefault("autotune", {})
+    at["bots"] = {str(k): bool(v) for k, v in (at.get("bots") or {}).items()}
+    at["every_hours"] = int(min(168, max(6, float(at.get("every_hours", 24)))))
     bots = s.get("bots") or {}
     if not isinstance(bots, dict):
         raise ValueError("bots 必须是 {id: 配置}")

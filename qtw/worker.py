@@ -81,6 +81,14 @@ def _loop():
                 bots[bid] = {"last_run": iso(utcnow()), "last_error": str(e)[:300], "events": []}
         for k in [k for k in bots if k not in ids]:
             bots.pop(k)
+        try:  # 到时间的机器人在后台做一次走步验证调参（不阻塞交易周期）
+            from . import tune
+            for bid in ids:
+                if tune.due(cfg, bid):
+                    tune.start(bid, "定时")
+                    break
+        except Exception:  # noqa: BLE001
+            log.exception("autotune schedule failed")
         now = utcnow()
         _state.update(last_run=iso(now), last_run_la=la(now), last_run_sh=sh(now))
         # 任一机器人的 K 线先收盘就先醒（4h 主策略 + 1h 短周期 → 每小时整点 + 5 秒）
