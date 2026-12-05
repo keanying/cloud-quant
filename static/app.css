@@ -174,6 +174,12 @@ button.tile:hover { border-color: #C9D6CD; }
 .chart { width: 100%; height: clamp(240px, 34vh, 520px); position: relative; }
 .chart.sm { height: clamp(150px, 18vh, 260px); }
 .chart.lg { height: clamp(320px, 52vh, 760px); }
+.ktip { position: absolute; z-index: 4; display: none; pointer-events: none; min-width: 168px; padding: 8px 10px; border-radius: 8px;
+  background: rgba(24,30,27,.94); color: #E8ECE9; font-size: .76rem; line-height: 1.55; box-shadow: 0 6px 20px rgba(0,0,0,.25); font-variant-numeric: tabular-nums; }
+.ktip .kh { color: #9FC2AC; font-weight: 600; margin-bottom: 2px; white-space: nowrap; }
+.ktip > div:not(.kh) { display: flex; justify-content: space-between; gap: 16px; }
+.ktip span { color: #A9B2AC; } .ktip b { font-weight: 600; color: #fff; }
+.ktip b.up { color: #6FCF97; } .ktip b.down { color: #F08A8F; }
 .chart .ph { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted2); font-size: .9rem; }
 .hero .chart .ph { color: rgba(255,255,255,.8); }
 

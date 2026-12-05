@@ -52,9 +52,10 @@ class OkxPublic:
             rows.extend(more)
         # 只保留 confirm=1（已收盘）
         rows = [r for r in rows if len(r) < 9 or str(r[8]) == "1"]
+        # [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]；volCcyQuote = 成交额（USDT）
         df = pd.DataFrame(
-            [[from_ms(r[0]), r[1], r[2], r[3], r[4], r[5]] for r in rows],
-            columns=["open_time", "open", "high", "low", "close", "volume"],
+            [[from_ms(r[0]), r[1], r[2], r[3], r[4], r[5], r[7] if len(r) > 7 else None] for r in rows],
+            columns=["open_time", "open", "high", "low", "close", "volume", "quote_volume"],
         )
         if not df.empty:
             df["open_time"] = pd.to_datetime(df["open_time"], utc=True)

@@ -37,16 +37,16 @@ class GatePublic:
                     # [t, quote_vol, close, high, low, open, base_vol, window_closed]
                     if len(r) >= 8 and str(r[7]).lower() != "true":
                         continue
-                    rows.append([int(r[0]), r[5], r[3], r[4], r[2], r[6]])
+                    rows.append([int(r[0]), r[5], r[3], r[4], r[2], r[6], r[1]])
             else:
                 data = self.http.get("/futures/usdt/candlesticks",
                                      {"contract": pair(symbol), "interval": interval, "from": cur, "to": to})
                 for r in data:
-                    rows.append([int(r["t"]), r["o"], r["h"], r["l"], r["c"], r.get("v", 0)])
+                    rows.append([int(r["t"]), r["o"], r["h"], r["l"], r["c"], r.get("v", 0), r.get("sum")])  # sum = 成交额（USDT）
             if not isinstance(data, list):
                 raise MarketDataError(f"Gate 返回格式异常: {str(data)[:120]}")
             cur = to + 1
-        df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume"])
+        df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "quote_volume"])
         if not df.empty:
             df["open_time"] = pd.to_datetime(df["open_time"], unit="s", utc=True)
         return self._tag(finalize(df, interval).tail(limit).reset_index(drop=True), market)

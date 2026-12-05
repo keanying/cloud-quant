@@ -3,6 +3,7 @@
   "use strict";
   const { tip, $, $$, esc, fin, f2, fp, pct, sgn, spct, ud, shT, coin, symCell, sideTag, stateTag, MKT, S } = Q;
   let chart = null, cs = null, lastBar = 0, loadedKey = "", liveAt = 0;
+  const qvMap = new Map(); // K 线时间 → 成交额（USDT）
   const IVS = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 
   /** 当前机器人的币种：信号行 → 机器人自己的列表 → 全局列表，再加上手里还拿着的币。 */
@@ -77,8 +78,10 @@
     box.innerHTML = "";
     chart = Q.chart(box); if (!chart) return;
     cs = chart.addCandlestickSeries({ upColor: "#3E7A55", downColor: "#B4474F", borderVisible: false, wickUpColor: "#3E7A55", wickDownColor: "#B4474F" });
-    cs.setData(d.candles);
+    cs.setData(d.candles.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
     lastBar = d.candles.length ? d.candles[d.candles.length - 1].time : 0;
+    qvMap.clear(); d.candles.forEach((c) => qvMap.set(c.time, c.qv));
+    hoverBox(box, d.symbol, d.interval);
     if (d.fast.length) chart.addLineSeries({ color: "#8FA897", lineWidth: 2, title: `SMA${d.fast_ma}`, priceLineVisible: false, lastValueVisible: false }).setData(d.fast);
     if (d.slow.length) chart.addLineSeries({ color: "#1F2421", lineWidth: 2, title: `SMA${d.slow_ma}`, priceLineVisible: false, lastValueVisible: false }).setData(d.slow);
     if (d.trend && d.trend.length) chart.addLineSeries({ color: "#C89B3C", lineWidth: 1, lineStyle: 2, title: `趋势 SMA${d.trend_ma}`, priceLineVisible: false, lastValueVisible: false }).setData(d.trend);
@@ -93,6 +96,33 @@
     $("#mSrc", el).innerHTML = `${esc((d.venue || "").toUpperCase())} · ${esc(MKT[d.market])} · ${esc(d.interval)} ${tip("K 线", [["数据来源", esc(d.data_source || "—")], ["拉取于", shT(d.fetched_at, "short")],
       d.interval !== d.strategy_interval ? `这个周期只看 K 线；均线和信号只画在策略周期 ${esc(d.strategy_interval)} 上（★）` : d.kind === "taker_flow" ? "箭头 = 主动量信号变化（多 / 空 / 平）" : `线：SMA${d.fast_ma} 快线（浅绿）、SMA${d.slow_ma} 慢线（黑）${d.trend_ma ? `、SMA${d.trend_ma} 趋势线（金色虚线）` : ""}`,
       "最后一根随官方推送实时更新", "虚线 = 入场价，红线 = 止损，绿线 = 止盈"])}`;
+  }
+
+  /** 成交额：$91.7万 / $3.25亿 */
+  const money = (v) => (!fin(v) ? "—" : v >= 1e8 ? `$${(v / 1e8).toFixed(2)}亿` : v >= 1e4 ? `$${(v / 1e4).toFixed(1)}万` : `$${v.toFixed(0)}`);
+
+  /** 鼠标移到 K 线上：显示这根的开高低收、涨跌额 / 幅、振幅、成交额。 */
+  function hoverBox(box, symbol, interval) {
+    const tipEl = document.createElement("div");
+    tipEl.className = "ktip"; tipEl.setAttribute("aria-hidden", "true");
+    box.appendChild(tipEl);
+    chart.subscribeCrosshairMove((p) => {
+      const c = p && p.time != null && p.point && p.seriesData ? p.seriesData.get(cs) : null;
+      if (!c || !fin(c.open)) { tipEl.style.display = "none"; return; }
+      const chg = c.close - c.open, pc = c.open ? chg / c.open : NaN, amp = c.open ? (c.high - c.low) / c.open : NaN;
+      const cls = chg > 0 ? "up" : chg < 0 ? "down" : "";
+      const row = (k, v, k2 = "") => `<div><span>${k}</span><b class="${k2}">${v}</b></div>`;
+      tipEl.innerHTML = `<div class="kh">${esc(Q.base(symbol))} · ${esc(interval)} · ${shT(c.time, "short")}</div>
+        ${row("开盘", fp(c.open))}${row("最高", fp(c.high))}${row("最低", fp(c.low))}${row("收盘", fp(c.close), cls)}
+        ${row("涨跌额", `${chg > 0 ? "+" : ""}${fp(chg)}`, cls)}${row("涨跌幅", spct(pc), cls)}${row("振幅", fin(amp) ? `${(amp * 100).toFixed(2)}%` : "—")}
+        ${row("成交额", money(qvMap.get(c.time)))}`;
+      tipEl.style.display = "block";
+      const w = tipEl.offsetWidth, h = tipEl.offsetHeight, W = box.clientWidth, H = box.clientHeight;
+      let x = p.point.x + 16, y = p.point.y + 16;
+      if (x + w > W - 60) x = p.point.x - w - 16;
+      if (y + h > H - 24) y = Math.max(4, H - h - 24);
+      tipEl.style.left = `${Math.max(4, x)}px`; tipEl.style.top = `${Math.max(4, y)}px`;
+    });
   }
 
   function head() {
@@ -143,7 +173,7 @@
         try {
           const d = await Q.api(`/api/candles?symbol=${encodeURIComponent(sel())}&market=${mkt()}&bars=60&interval=${iv()}&${Q.botQ()}`);
           if (key !== loadedKey || !cs) return;
-          d.candles.filter((c) => c.time >= lastBar).forEach((c) => { try { cs.update(c); lastBar = c.time; } catch (_) { /* 忽略 */ } });
+          d.candles.filter((c) => c.time >= lastBar).forEach((c) => { try { cs.update({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close }); lastBar = c.time; qvMap.set(c.time, c.qv); } catch (_) { /* 忽略 */ } });
         } catch (_) { /* 下次再试 */ }
       }
     },
@@ -151,7 +181,7 @@
       Q.paintPx(el);
       if (!cs || mkt() !== "perp" && mkt() !== "spot") return;
       const f = live && live.forming && live.forming[`${iv()}:${sel()}:${mkt()}`];
-      if (f && f.time >= lastBar && [f.open, f.high, f.low, f.close].every(fin)) { try { cs.update({ time: f.time, open: f.open, high: f.high, low: f.low, close: f.close }); lastBar = f.time; liveAt = Date.now(); } catch (_) { /* 时间回退时忽略 */ } }
+      if (f && f.time >= lastBar && [f.open, f.high, f.low, f.close].every(fin)) { try { cs.update({ time: f.time, open: f.open, high: f.high, low: f.low, close: f.close }); lastBar = f.time; liveAt = Date.now(); if (f.qv != null) qvMap.set(f.time, f.qv); } catch (_) { /* 时间回退时忽略 */ } }
     },
     destroy() { chart = null; cs = null; },
   };

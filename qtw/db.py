@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS candles (
   venue TEXT NOT NULL, market TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL,
   open_time INTEGER NOT NULL,            -- 毫秒 UTC
   open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL,
+  quote_volume REAL,                     -- 成交额（USDT，交易所原样返回；拿不到为 NULL）
   data_source TEXT NOT NULL,             -- okx_public_rest / gate_public_rest
   source_host TEXT NOT NULL, fetched_at TEXT NOT NULL,
   PRIMARY KEY (venue, market, symbol, interval, open_time)
@@ -99,6 +100,9 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        # 旧库补列：成交额（2026-12-05）
+        if "quote_volume" not in {r[1] for r in conn.execute("PRAGMA table_info(candles)")}:
+            conn.execute("ALTER TABLE candles ADD COLUMN quote_volume REAL")
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         _CONNS[p] = conn
         return conn

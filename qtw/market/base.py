@@ -83,6 +83,9 @@ def finalize(df: pd.DataFrame, interval: str) -> pd.DataFrame:
     df = df[df["close_time"] <= now].reset_index(drop=True)
     for c in ("open", "high", "low", "close", "volume"):
         df[c] = df[c].astype(float)
+    if "quote_volume" in df:  # 成交额（USDT）只用于展示，策略不用
+        df["quote_volume"] = pd.to_numeric(df["quote_volume"], errors="coerce")
+        return df[CANDLE_COLS + ["quote_volume"]]
     return df[CANDLE_COLS]
 
 

@@ -485,10 +485,11 @@ def _store_closed(venue, market, symbol, interval, open_ms, o, h, l, c, v, sourc
     loop.run_in_executor(_ensure_io_pool(), _store_closed_sync, args)
 
 
-def _forming_put(venue, market, symbol, interval, open_ms, o, h, l, c, closed, source):
+def _forming_put(venue, market, symbol, interval, open_ms, o, h, l, c, closed, source, qv=None):
     with _lock:
         _forming[(venue, interval, symbol, market)] = {"time": int(open_ms) // 1000, "open": float(o), "high": float(h),
-                                                      "low": float(l), "close": float(c), "closed": closed, "source": source}
+                                                      "low": float(l), "close": float(c), "closed": closed, "source": source,
+                                                      "qv": None if qv in (None, "") else float(qv)}
         _bump()
 
 
@@ -713,8 +714,14 @@ def parse_okx_ws_candle(channel: str, row) -> dict | None:
         except (TypeError, ValueError):
             vol = 0.0
         kind = "trade"
+    qv = None
+    if not is_mark and len(row) > 7:
+        try:
+            qv = float(row[7])  # volCcyQuote = 成交额（USDT）
+        except (TypeError, ValueError):
+            qv = None
     return {"open_ms": open_ms, "open": o, "high": h, "low": l, "close": c,
-            "volume": vol, "closed": closed, "kind": kind}
+            "volume": vol, "quote_volume": qv, "closed": closed, "kind": kind}
 
 
 def apply_okx_candle_message(m, url, interval, inst_map) -> int:
@@ -743,7 +750,7 @@ def apply_okx_candle_message(m, url, interval, inst_map) -> int:
             continue
         _forming_put("okx", store_mkt, sym, interval, parsed["open_ms"],
                      parsed["open"], parsed["high"], parsed["low"], parsed["close"],
-                     parsed["closed"], source)
+                     parsed["closed"], source, parsed.get("quote_volume"))
         if parsed["closed"]:
             _store_closed("okx", store_mkt, sym, interval, parsed["open_ms"],
                           parsed["open"], parsed["high"], parsed["low"], parsed["close"],

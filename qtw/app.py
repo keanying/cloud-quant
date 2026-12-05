@@ -479,6 +479,14 @@ def _signal_cycle_meta(cfg: dict, sig: dict) -> dict:
             "rebalance_band": cfg["strategy"].get("rebalance_band", 0)}
 
 
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) else f
+
+
 @app.get("/api/candles")
 def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = "", interval: str = ""):
     """K 线。interval 为空 = 机器人的策略周期（带均线和信号标记）；
@@ -493,20 +501,21 @@ def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = "", i
         raise HTTPException(400, f"interval 只能是 {' / '.join(INTERVAL_MS)}")
     if iv != st["interval"]:
         try:
-            df = mcache.candles(cfg["venue"], symbol.upper(), iv, max(50, min(1000, bars)), market)
+            df = mcache.candles(cfg["venue"], symbol.upper(), iv, max(50, min(1000, bars)), market, need_turnover=True)
         except MarketDataError as e:
             raise HTTPException(502, f"行情获取失败：{e}") from e
         t = ((df["open_time"] - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)).astype(int).tolist()
         return ok({"symbol": symbol.upper(), "venue": cfg["venue"], "interval": iv, "strategy_interval": st["interval"], "market": market,
                    "data_source": df.attrs.get("data_source"), "source_host": df.attrs.get("source_host"), "fetched_at": df.attrs.get("fetched_at"),
-                   "candles": [{"time": int(t[i]), "open": r.open, "high": r.high, "low": r.low, "close": r.close} for i, r in enumerate(df.itertuples())],
+                   "candles": [{"time": int(t[i]), "open": r.open, "high": r.high, "low": r.low, "close": r.close, "qv": _num(getattr(r, "quote_volume", None))} for i, r in enumerate(df.itertuples())],
                    "fast": [], "slow": [], "trend": [], "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": 0,
                    "kind": st.get("kind", "dual_ma"), "flow": None, "markers": []})
     bars = max(st["slow_ma"] + 10, min(1000, bars))
     try:
-        df = mcache.candles(cfg["venue"], symbol.upper(), st["interval"], bars, market)
+        df = mcache.candles(cfg["venue"], symbol.upper(), st["interval"], bars, market, need_turnover=True)
     except MarketDataError as e:
         raise HTTPException(502, f"行情获取失败：{e}") from e
+    qv = df["quote_volume"].tolist() if "quote_volume" in df else [None] * len(df)
     ind = indicators(df, st["fast_ma"], st["slow_ma"], st["atr_period"], st.get("confirm_bars", 1), st.get("trend_ma", 0))
     is_flow = st.get("kind") == "taker_flow"
     flow_detail = None
@@ -522,7 +531,8 @@ def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = "", i
     return ok({"symbol": symbol.upper(), "venue": cfg["venue"], "interval": st["interval"], "strategy_interval": st["interval"], "market": market,
                "data_source": df.attrs.get("data_source"), "source_host": df.attrs.get("source_host"),
                "fetched_at": df.attrs.get("fetched_at"),
-               "candles": [{"time": int(t[i]), "open": r.open, "high": r.high, "low": r.low, "close": r.close}
+               "candles": [{"time": int(t[i]), "open": r.open, "high": r.high, "low": r.low, "close": r.close,
+                            "qv": _num(qv[i]) if i < len(qv) and len(qv) == len(ind) else None}
                            for i, r in enumerate(ind.itertuples())],
                "fast": [{"time": int(t[i]), "value": v} for i, v in enumerate(ind["sma_fast"]) if not pd.isna(v)],
                "slow": [{"time": int(t[i]), "value": v} for i, v in enumerate(ind["sma_slow"]) if not pd.isna(v)],
