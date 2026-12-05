@@ -30,12 +30,13 @@
   const base = (sym) => String(sym || "").replace(/USDT$/, "");
   const coin = (sym, cls = "") => { const b = base(sym); let bg = COIN[b]; if (!bg) { let h = 0; for (const c of b) h = (h * 31 + c.charCodeAt(0)) % 360; bg = `hsl(${h} 45% 42%)`; } return `<span class="coin ${cls}" style="background:${bg}" aria-hidden="true">${esc(b.slice(0, 4))}</span>`; };
   const symCell = (sym) => `<span class="sym">${coin(sym)}${esc(base(sym))}</span>`;
-  const SIDE = { long: ["做多", "up"], short: ["做空", "down"], flat: ["空仓", "gray"] };
+  // 方向与状态用白话：「空仓」容易和「做空」混淆，统一叫「观望」
+  const SIDE = { long: ["做多", "up"], short: ["做空", "down"], flat: ["观望", "gray"] };
   const MKT = { perp: "USDT 永续", spot: "现货", "-": "—" };
   const STATE = {
-    holding: ["持有中", "up"], exit_pending: ["待离场", "warn"], entry_pending: ["待入场", "up"], flat: ["空仓", "gray"],
-    blocked: ["止损锁定", "warn"], trend_wait: ["等趋势", "gray"], regime_wait: ["BTC 熊市过滤", "warn"], chop_wait: ["震荡过滤", "gray"],
-    short_paused: ["空头熔断", "warn"], halted: ["已暂停", "warn"], held_outside: ["池外持仓", "warn"],
+    holding: ["已持仓", "up"], exit_pending: ["准备平仓", "warn"], entry_pending: ["准备开仓", "up"], flat: ["不持仓", "gray"],
+    blocked: ["止损后观望", "warn"], trend_wait: ["等趋势确认", "gray"], regime_wait: ["BTC 走弱，暂不做多", "warn"], chop_wait: ["震荡市，暂不开仓", "gray"],
+    short_paused: ["暂停做空", "warn"], halted: ["已手动暂停", "warn"], held_outside: ["不在交易列表", "warn"],
   };
   const sideTag = (s) => { const [l, c] = SIDE[s] || SIDE.flat; return `<span class="tag ${c}">${l}</span>`; };
   const stateTag = (s) => { const [l, c] = STATE[s] || [s || "—", "gray"]; return `<span class="tag ${c}">${esc(l)}</span>`; };
@@ -52,16 +53,20 @@
   };
   const ic = (n, s = 20) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[n] || ""}</svg>`;
 
+  // [路由, 侧栏名称, 页面一句话说明]
   const NAV = [
-    ["home", "首页", ["账户总览、运行状态、关键指标", "行情速览：USDT 永续标记价，官方公共推送实时更新", "持仓与最新动态（成交 + 信号变化）", "顶部可切换机器人：主策略 / 附加机器人各有独立纸面账本"]],
-    ["auto", "量化自动交易", ["7×24 全天自动做多 / 做空", "多空都走 USDT 永续，1 倍保证金", "推送价越过止损 / 止盈线立即离场，另有 15 秒兜底轮询", "永续持仓按官方资金费率记资金费"]],
-    ["market", "行情与信号", ["实时 K 线，SMA 快 / 慢 / 趋势线与信号标记", "主动买卖量机器人显示 8 个周期的主动量热力条", "点击币种查看方向、状态与进出场时机"]],
-    ["backtest", "回测报告", ["交易所官方历史 K 线，信号用已收盘 K 线、下一根开盘成交", "按 taker 手续费计费，不计资金费", "主动买卖量机器人用 Gate 官方 5m K 线 + 主动量统计（最近约 34 天）"]],
-    ["orders", "持仓与成交", ["纸面持仓：平仓、暂停 / 恢复、一键清仓", "交易记录：开平配对，含手续费与资金费", "成交流水与下单路由日志"]],
-    ["risk", "风控与策略", ["自动交易开关、实时止损、资金费记账", "策略参数、风控上限、手续费、标的池", "附加机器人（1h 双均线、多周期主动买卖量）"]],
-    ["settings", "API 与实盘", ["行情源 OKX / Gate", "交易所 API 密钥加密保存在本机", "实盘需 5 道闸门全部通过，默认纸面"]],
-    ["help", "帮助", ["交易规则、各页面说明与风险提示"]],
+    ["home", "总览", "一眼看清：赚了多少、手里拿着什么、行情怎么样"],
+    ["auto", "自动交易", "打开 / 关闭机器人，看它对每个币的下一步打算"],
+    ["market", "行情", "看 K 线，以及系统对每个币的判断"],
+    ["backtest", "回测", "用历史行情试跑策略，不影响账户"],
+    ["orders", "交易记录", "当前持仓、已完成的每笔交易和手续费明细"],
+    ["risk", "策略设置", "每笔亏多少、买哪些币、策略参数"],
+    ["settings", "账户与实盘", "连接交易所 API，切换模拟 / 实盘"],
+    ["help", "帮助", "名词解释与使用说明"],
   ];
+  /** 机器人短名：主策略 / 1小时策略 / 主动量策略 */
+  const botShort = (b) => (b.id === "main" ? "主策略" : b.kind === "taker_flow" ? "主动量策略" : b.id === "fast" ? "1小时策略" : b.name);
+  const botDesc = (b) => (b.id === "main" ? `${b.interval} 均线趋势，长期回测验证过，可实盘` : b.kind === "taker_flow" ? "看 8 个周期的主动买卖量，5 分钟判断一次，只做模拟" : `${b.interval} 均线趋势，短周期版本，只做模拟`);
 
   const S = { page: "home", bot: localStorage.getItem("qtw.bot") || "main", status: null, at: null, live: null, sig: {}, sigAt: {}, prevPx: {} };
 
@@ -118,7 +123,10 @@
   addEventListener("scroll", () => { if (tipBtn && !tipPinned) closeTip(); else if (tipBtn) placeTip(tipBtn); }, true);
   addEventListener("resize", closeTip);
 
-  const Q = (window.Q = { tip, $, $$, esc, fin, f2, fp, pct, sgn, spct, ud, shT, ago, coin, symCell, base, sideTag, stateTag, SIDE, MKT, STATE, ic, S, pages: {}, NAV });
+  const Q = (window.Q = { botShort, botDesc, tip, $, $$, esc, fin, f2, fp, pct, sgn, spct, ud, shT, ago, coin, symCell, base, sideTag, stateTag, SIDE, MKT, STATE, ic, S, pages: {}, NAV });
+
+  /** 卡片标题：标题 + 一行白话说明（这块是干什么的）+ 右侧附加内容 */
+  Q.head = (title, cap = "", right = "", tipHtml = "") => `<div class="ch"><div class="ch-t"><h2>${title}${tipHtml ? " " + tipHtml : ""}</h2>${cap ? `<p class="cap">${cap}</p>` : ""}</div>${right ? `<div class="ch-r">${right}</div>` : ""}</div>`;
 
   /* ---------- API / 提示 / 弹窗 ---------- */
   Q.api = async (path, opt = {}) => {
@@ -211,35 +219,23 @@
 
   /* ---------- 外壳 ---------- */
   function renderRail() {
-    $("#rail").innerHTML = NAV.map(([id, label]) => `<a href="#/${id}" aria-label="${label}" ${S.page === id ? 'aria-current="page"' : ""}>${ic(id)}<span class="tip">${label}</span></a>`).join("") + '<span class="sep"></span><span class="me" title="kean">K</span>';
+    $("#rail").innerHTML = NAV.map(([id, label]) => `<a href="#/${id}" ${S.page === id ? 'aria-current="page"' : ""}>${ic(id)}<span class="lb">${label}</span></a>`).join("");
   }
+  /** 顶部只有一个状态：自动交易开 / 关 + 模拟 / 实盘 + 行情是否断开。 */
   function renderPills() {
-    const d = S.at, lv = S.live;
-    if (!d) { $("#pills").innerHTML = `<span class="pill bad"><i></i>${esc(S.atErr ? "后端不可用：" + S.atErr : "连接中…")}</span>`; return; }
-    const rt = d.realtime || {}, tw = rt.tick_watcher || {};
-    const st = (lv && lv.stream) || {};
-    const fresh = st.quotes_ws_fresh ?? rt.quotes_ws_fresh;
-    const mode = st.mode || rt.stream_mode;
-    const strm = fresh ? ["ok", `${d.venue.toUpperCase()} 实时推送`] : mode ? ["warn", `${d.venue.toUpperCase()} · ${mode === "rest" ? "REST 兜底" : mode}`] : ["bad", "行情未连接"];
-    $("#pills").innerHTML = [
-      `<a class="pill ${strm[0]}" href="#/settings" title="行情连接状态，点击查看"><i></i>${esc(strm[1])}</a>`,
-      `<span class="pill ${tw.running && rt.tick_stops ? "ok" : "warn"}" title="推送价一越过止损 / 止盈线就立即离场，另有 15 秒兜底轮询"><i></i>实时止损${tw.running && rt.tick_stops ? "" : "（关）"}</span>`,
-      `<a class="pill ${d.worker.running ? "ok" : "bad"}" href="#/auto"><i></i>自动交易${d.worker.running ? "运行中" : "已停止"}</a>`,
-      d.mode === "live" ? `<a class="pill live" href="#/settings"><i></i>实盘</a>` : `<a class="pill ok" href="#/settings" title="纸面模拟：不下真实订单"><i></i>纸面模拟</a>`,
-    ].join("");
-    $$("#pills a").forEach((a) => (a.style.textDecoration = "none", a.style.color = "inherit"));
+    const d = S.at, lv = S.live, el = $("#pills"); if (!el) return;
+    if (!d) { el.innerHTML = `<span class="pill bad"><i></i>${esc(S.atErr ? "连不上后台：" + S.atErr : "连接中…")}</span>`; return; }
+    const st = (lv && lv.stream) || {}, rt = d.realtime || {};
+    const feed = (st.quotes_ws_fresh ?? rt.quotes_ws_fresh) ? "" : " · 行情断开";
+    const cls = !d.worker.running ? "bad" : feed ? "warn" : "ok";
+    el.innerHTML = `<a class="pill ${cls}" href="#/auto" title="点击进入自动交易"><i></i>${d.worker.running ? "自动交易运行中" : "自动交易已停止"} · ${d.mode === "live" ? '<b class="down">实盘</b>' : "模拟"}${feed}</a>`;
   }
   function renderBotSeg() {
     const d = S.at; if (!d) return;
     if (!d.bots.find((b) => b.id === S.bot)) S.bot = "main";
-    $("#botSeg").innerHTML = d.bots.map((b) => `<button type="button" data-bot="${esc(b.id)}" aria-pressed="${b.id === S.bot}" title="${esc(b.name)}${b.enabled ? "" : "（停用）"}">${esc(b.id === "main" ? `主策略 ${b.interval}` : `${b.name.replace(/双均线/, "").trim()}`)}${b.enabled ? "" : " · 停"}</button>`).join("");
+    $("#botSeg").innerHTML = `<span class="seg-l">查看</span>` + d.bots.map((b) => `<button type="button" data-bot="${esc(b.id)}" aria-pressed="${b.id === S.bot}" title="${esc(botDesc(b))}">${esc(botShort(b))}${b.enabled ? "" : "<small> 停</small>"}</button>`).join("");
     $$("#botSeg [data-bot]").forEach((el) => (el.onclick = () => { if (S.bot === el.dataset.bot) return; S.bot = el.dataset.bot; localStorage.setItem("qtw.bot", S.bot); renderBotSeg(); Q.rerender(); }));
   }
-  $("#runBtn") && ($("#runBtn").onclick = async (e) => {
-    const b = e.currentTarget; b.disabled = true;
-    await Q.act("跑一轮", () => Q.api(`/api/cycle?${Q.botQ()}`, { method: "POST" }));
-    b.disabled = false; S.sigAt = {};
-  });
 
   /* ---------- 路由 ---------- */
   let cur = null, timers = [];
@@ -253,8 +249,8 @@
     dropCharts();
     cur = Q.pages[S.page];
     const n = NAV.find((x) => x[0] === S.page);
-    $("#pageTitle").textContent = S.page === "home" ? greet() : n[1];
-    $("#pageTip").innerHTML = tip(n[1], n[2], `${n[1]}说明`);
+    $("#pageTitle").textContent = n[1];
+    $("#pageDesc").textContent = n[2];
     closeTip();
     document.title = `QTW · ${n[1]}`;
     renderRail();
@@ -263,11 +259,6 @@
     try { await cur.render(el); } catch (e) { el.innerHTML = `<div class="card"><div class="empty down">页面加载失败：${esc(e.message)}</div></div>`; console.error(e); }
     if (cur.refresh) Q.every(cur.every || 5000, () => Promise.resolve().then(() => cur.refresh($("#page"))).catch((e) => console.error(e)));
   }
-  function greet() {
-    const h = Number(new Date().toLocaleString("en-US", { timeZone: TZ, hour: "numeric", hour12: false }));
-    return `${h < 5 ? "夜深了" : h < 11 ? "早上好" : h < 13 ? "中午好" : h < 18 ? "下午好" : "晚上好"}，kean`;
-  }
-
   /* ---------- SSE 实时推送 ---------- */
   function connectLive() {
     let es;
@@ -291,7 +282,7 @@
   };
 
   Q.boot = async () => {
-    const ft = $("#foot"); if (ft) ft.innerHTML = `纸面 / 研究工具，不构成投资建议 ${tip("风险提示", [{ warn: "实盘交易可能亏损全部本金。" }, "所有价格来自 OKX / Gate.io 官方公共行情，拿不到就显示 —，不会编造", "时间统一为北京时间（UTC+8）", "默认纸面模拟；实盘需 5 道闸门全部通过"])}`;
+    const ft = $("#foot"); if (ft) ft.textContent = "价格来自 OKX / Gate.io 官方行情 · 北京时间 · 不构成投资建议，实盘可能亏损全部本金";
     window.addEventListener("hashchange", route);
     await Promise.all([Q.refreshCore(), Q.refreshStatus()]);
     route();

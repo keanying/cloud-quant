@@ -5,26 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>QTW · 量化交易</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='10' fill='%2355725F'/%3E%3Cpath d='M7 21l6-6 4 4 8-9' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/app.css?v=3.1.0" />
+  <link rel="stylesheet" href="/static/app.css?v=3.2.0" />
 </head>
 <body>
   <a class="skip" href="#page">跳到主要内容</a>
   <div class="app">
-    <nav class="rail" id="rail" aria-label="主导航"></nav>
+    <nav class="rail" aria-label="主导航"><div class="logo"><svg width="26" height="26" viewBox="0 0 44 44" aria-hidden="true"><g stroke="#4E6B58" stroke-width="3.6" stroke-linecap="round"><path d="M22 4v9M22 31v9M4 22h9M31 22h9M9.3 9.3l6.4 6.4M28.3 28.3l6.4 6.4M9.3 34.7l6.4-6.4M28.3 15.7l6.4-6.4"/></g></svg><b>QTW 量化</b></div><div id="rail"></div></nav>
     <div class="main">
       <header class="top">
-        <div class="brand" aria-hidden="true">
-          <svg width="40" height="40" viewBox="0 0 44 44"><g stroke="#4E6B58" stroke-width="3.2" stroke-linecap="round"><path d="M22 4v9M22 31v9M4 22h9M31 22h9M9.3 9.3l6.4 6.4M28.3 28.3l6.4 6.4M9.3 34.7l6.4-6.4M28.3 15.7l6.4-6.4"/></g></svg>
-        </div>
-        <div class="ttl">
-          <div class="ttl-row"><h1 id="pageTitle">QTW</h1><span id="pageTip"></span></div>
-        </div>
+        <div class="ttl"><h1 id="pageTitle">QTW</h1><p class="muted" id="pageDesc"></p></div>
         <div class="top-r">
           <div class="pills" id="pills" aria-live="polite"></div>
-          <div class="seg" id="botSeg" role="group" aria-label="选择机器人"></div>
-          <button class="btn dark" id="runBtn" type="button" title="按最新已收盘 K 线给当前机器人跑一轮（纸面）">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg><span>跑一轮</span>
-          </button>
+          <div class="seg" id="botSeg" role="group" aria-label="选择查看哪个机器人"></div>
         </div>
       </header>
       <main class="page" id="page" tabindex="-1"></main>
@@ -36,15 +28,15 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
-  <script src="/static/js/core.js?v=3.1.0"></script>
-  <script src="/static/js/home.js?v=3.1.0"></script>
-  <script src="/static/js/auto.js?v=3.1.0"></script>
-  <script src="/static/js/market.js?v=3.1.0"></script>
-  <script src="/static/js/backtest.js?v=3.1.0"></script>
-  <script src="/static/js/orders.js?v=3.1.0"></script>
-  <script src="/static/js/risk.js?v=3.1.0"></script>
-  <script src="/static/js/settings.js?v=3.1.0"></script>
-  <script src="/static/js/help.js?v=3.1.0"></script>
+  <script src="/static/js/core.js?v=3.2.0"></script>
+  <script src="/static/js/home.js?v=3.2.0"></script>
+  <script src="/static/js/auto.js?v=3.2.0"></script>
+  <script src="/static/js/market.js?v=3.2.0"></script>
+  <script src="/static/js/backtest.js?v=3.2.0"></script>
+  <script src="/static/js/orders.js?v=3.2.0"></script>
+  <script src="/static/js/risk.js?v=3.2.0"></script>
+  <script src="/static/js/settings.js?v=3.2.0"></script>
+  <script src="/static/js/help.js?v=3.2.0"></script>
   <script>Q.boot();</script>
 </body>
 </html>

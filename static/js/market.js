@@ -1,4 +1,4 @@
-/* 行情与信号：币种列表（实时价 + 信号状态）、K 线（SMA 快 / 慢 / 趋势线 + 交叉标记，实时更新）、信号详情、信号变化日志。 */
+/* 行情：左边币种列表 + 系统判断，右边 K 线（实时更新）。 */
 (() => {
   "use strict";
   const { tip, $, $$, esc, fin, f2, fp, pct, sgn, spct, ud, shT, coin, symCell, sideTag, stateTag, MKT, S } = Q;
@@ -10,33 +10,33 @@
   function list() {
     const sg = S.sig[S.bot] || {}, rows = sg.rows || [];
     const syms = rows.length ? rows.map((r) => r.symbol) : (S.at ? S.at.symbols : []);
-    return `<h2>币种 ${tip("币种列表", [["信号周期", esc(sg.interval || (Q.bot() || {}).interval || "—")], "永续价为官方推送的标记价", "点一行切换右侧 K 线与下方详情"])}</h2>
-      <div class="scroll"><table class="tbl"><thead><tr><th>币种</th><th class="r">永续价</th><th>信号</th><th>状态</th></tr></thead><tbody>
+    return Q.head("币种", "点一个币，右边显示它的 K 线") + `<div class="scroll"><table class="tbl"><thead><tr><th>币种</th><th class="r">价格</th><th>判断</th></tr></thead><tbody>
       ${syms.map((s) => { const r = rows.find((x) => x.symbol === s) || {}; const q = Q.px(s, "perp");
         return `<tr class="click ${s === sel() ? "sel" : ""}" data-sym="${esc(s)}" tabindex="0"><td>${symCell(s)}</td><td class="r num" data-px="${esc(s)}:perp">${q ? fp(q.price, 7) : fp(r.perp_close)}</td>
-          <td>${r.side ? sideTag(r.side) : "—"}</td><td>${r.state ? stateTag(r.state) : r.error ? '<span class="tag down">错误</span>' : "—"}</td></tr>`; }).join("")}</tbody></table></div>`;
+          <td>${r.side ? sideTag(r.side) : r.error ? '<span class="tag down">出错</span>' : "—"}</td></tr>`; }).join("")}</tbody></table></div>`;
   }
 
   function detail() {
     const sg = S.sig[S.bot] || {}, r = (sg.rows || []).find((x) => x.symbol === sel());
-    if (!r) return `<h2>信号详情</h2><div class="empty">${sg.error ? esc(sg.error) : "正在计算信号…"}</div>`;
-    if (r.error && r.signal == null) return `<h2>信号详情 · ${esc(Q.base(r.symbol))}</h2><div class="warnbox">${esc(r.error)}</div>`;
-    const it = (k, v) => `<div class="it"><span>${k}</span><b class="num">${v}</b></div>`;
-    const more = tip(`${Q.base(r.symbol)} 信号明细`, [
-      ["K 线收盘", esc(r.as_of_sh || "—")], ["信号起始", shT(r.signal_since, "short")], ["下次检查", esc(r.next_check_sh || "—")],
-      ...(r.flow ? [] : [["SMA 快 / 慢", `${fp(r.sma_fast)} / ${fp(r.sma_slow)}`], r.trend_ma != null ? ["趋势线", fp(r.trend_ma)] : null]),
-      ["ATR", fp(r.atr)], ["风险金额", `${f2(r.risk_usdt)} USDT`],
-      r.capped_by ? ["仓位约束", esc({ risk: "单笔风险", weight: "单币权重", gross: "总敞口", none: "—" }[r.capped_by] || r.capped_by)] : null,
-      ["单币波动率系数", fin(r.name_vol_mult) ? f2(r.name_vol_mult, 2) : "—"], ["数据来源", esc(r.data_source || "—")],
-      { h: "入场" }, { p: esc(r.entry_timing || "—") }, { h: "离场" }, { p: esc(r.exit_timing || "—") }]);
-    return `<h2>${coin(r.symbol)} ${esc(Q.base(r.symbol))} 信号 ${more}</h2>
-      <div class="tags">${r.state === "flat" ? "" : sideTag(r.side)}${stateTag(r.state)}${r.trend_ok === false && !r.flow ? '<span class="tag gray">逆趋势</span>' : ""}${r.btc_regime_block_long ? '<span class="tag warn">BTC 熊市过滤</span>' : ""}</div>
-      ${r.flow ? flowBox(r.flow) : ""}
-      <div class="list">
-        ${it("已收盘价", fp(r.bar_close))}
-        ${it(r.stop_source === "position" ? "持仓止损" : "建议止损", fp(r.stop_price))}
-        ${it("目标名义", `${f2(r.target_notional_usdt)} USDT · ${pct(r.target_weight, 1)}`)}</div>
-      ${r.warning ? `<div class="warnbox">${esc(r.warning)}</div>` : ""}`;
+    const title = `系统怎么看 ${esc(Q.base(sel()))}`, cap = "每根 K 线收盘后重新判断一次";
+    if (!r) return Q.head(title, cap) + `<div class="empty">${sg.error ? esc(sg.error) : "正在计算…"}</div>`;
+    if (r.error && r.signal == null) return Q.head(title, cap) + `<div class="warnbox">${esc(r.error)}</div>`;
+    const more = tip("技术细节", [
+      ["K 线收盘", esc(r.as_of_sh || "—")], ["这个判断从", shT(r.signal_since, "short")],
+      ...(r.flow ? [] : [["均线 快 / 慢", `${fp(r.sma_fast)} / ${fp(r.sma_slow)}`], r.trend_ma != null ? ["趋势线", fp(r.trend_ma)] : null]),
+      ["ATR（平均波动）", fp(r.atr)], ["这笔最多亏", `${f2(r.risk_usdt)} USDT`],
+      r.capped_by ? ["金额被什么限制", esc({ risk: "每笔风险", weight: "单币上限", gross: "总仓位上限", none: "—" }[r.capped_by] || r.capped_by)] : null,
+      ["数据来源", esc(r.data_source || "—")]]);
+    const why = [r.state === "flat" || r.state === "entry_pending" ? r.entry_timing : r.exit_timing].filter(Boolean)[0];
+    return Q.head(title, cap, "", more) + `<div class="say">
+        <div><span>判断</span><b>${sideTag(r.side)}</b></div>
+        <div><span>现在</span><b>${stateTag(r.state)}</b></div>
+        <div><span>${r.stop_source === "position" ? "止损价（碰到就平仓）" : "如果开仓，止损价"}</span><b class="num">${r.state === "flat" || !(r.stop_price > 0) ? "—" : fp(r.stop_price)}</b></div>
+        <div><span>计划金额</span><b class="num">${r.state === "flat" || !fin(r.target_notional_usdt) ? "—" : `${f2(r.target_notional_usdt)} USDT`}</b></div>
+        <div><span>下次检查</span><b class="num">${esc(r.next_check_sh || "—")}</b></div></div>
+      ${why ? `<p class="muted" style="margin:0;font-size:.9rem">${esc(why)}</p>` : ""}
+      ${r.warning ? `<div class="warnbox">${esc(r.warning)}</div>` : ""}
+      ${r.flow ? `<details class="more"><summary>买卖力量（主动量策略的依据）</summary><div class="in">${flowBox(r.flow)}</div></details>` : ""}`;
   }
 
   /** 多周期主动买卖量：综合分刻度 + 8 个周期的热力格。 */
@@ -44,7 +44,7 @@
     const pos = (v) => `${Math.max(0, Math.min(100, (v + 1) * 50))}%`;
     const col = (c) => c == null ? "#F3F2EE" : c >= 0 ? `rgba(62,122,85,${0.12 + 0.6 * Math.min(1, c)})` : `rgba(180,71,79,${0.12 + 0.6 * Math.min(1, -c)})`;
     const ink = (c) => c != null && Math.abs(c) > 0.55 ? "#fff" : "var(--ink)";
-    return `<div class="list"><div class="it"><span>主动量综合分 ${tip("多周期主动买卖量", [
+    return `<div class="list"><div class="it"><span>综合分（正 = 买方强，负 = 卖方强） ${tip("多周期主动买卖量", [
         ["综合分", fin(f.score) ? sgn(f.score, 3) : "—"], ["入场线", `±${f.entry}`], ["离场线", `${f.exit}`], ["周期一致度", `${pct(f.agree, 0)}（需 ≥ ${pct(f.min_agree, 0)}）`], ["可用周期", `${f.n_tfs} / ${f.tfs.length}（需 ≥ ${f.min_tfs}）`],
         { h: "公式" }, "每个周期：I = (主动买 − 主动卖) / (主动买 + 主动卖)，取最近若干个已收盘桶", "z = I 相对它自己过去 48 个桶的标准分，得分 c = clip(z/2, −1, 1)", "综合分 = 各周期 c 的加权平均",
         { h: "数据" }, esc(f.source), "10 分钟由两根 5 分钟合成；1 分钟由逐笔成交推送实时汇总", { warn: "研究显示主动买卖不平衡对下一根收益几乎没有预测力，这个机器人只做纸面。" }])}</span><b class="num ${ud(f.score)}">${fin(f.score) ? sgn(f.score, 2) : "—"}</b></div></div>
@@ -52,12 +52,6 @@
       <div class="legend muted2"><span>主动卖</span><span>一致度 ${pct(f.agree, 0)} · ${f.n_tfs}/${f.tfs.length} 周期</span><span>主动买</span></div>
       <div class="flowgrid">${f.tfs.map((t) => `<div class="flowcell" style="background:${col(t.c)};color:${ink(t.c)}" title="${esc(t.error || "")}"><span>${esc(t.tf)}</span><b>${t.c == null ? "—" : sgn(t.c, 2)}</b>
         <span style="font-size:.7rem;opacity:.85">${t.imb == null ? esc(t.error ? "缺" : "") : `买占 ${pct((1 + t.imb) / 2, 0)}`}</span></div>`).join("")}</div>`;
-  }
-
-  function logBox() {
-    const sg = S.sig[S.bot] || {}, rows = sg.signal_log || [];
-    return `<h2>信号变化日志<span class="sub">最近 ${rows.length} 条</span></h2>${rows.length ? `<div class="scroll"><table class="tbl"><thead><tr><th>时间</th><th>币种</th><th>K 线</th><th>变化</th><th>本周期动作</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr><td class="nw num">${esc(r.time_sh || "")}</td><td>${esc(Q.base(r.symbol))}</td><td class="nw num">${esc(r.bar_time_sh || "")}</td><td class="nw">${esc(r.old_cn)} → <b>${esc(r.new_cn)}</b></td><td class="muted">${esc(r.action || "—")}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">还没有信号变化</div>'}`;
   }
 
   async function loadChart(el, force = false) {
@@ -99,7 +93,7 @@
       <span class="num" style="font-size:1.5rem;font-weight:600" data-px="${esc(sel())}:${mkt()}">${q ? fp(q.price, 7) : "—"}</span>
 
       <div class="seg soft" role="group" aria-label="市场" style="margin-left:auto">${["perp", "spot"].map((m) => `<button type="button" data-mkt="${m}" aria-pressed="${m === mkt()}">${MKT[m]}</button>`).join("")}</div>
-      <button class="btn line sm" id="mReload">刷新 K 线</button></div>`;
+      <button class="btn line sm" id="mReload">刷新</button></div>`;
   }
   function bindHead(el) {
     $$("[data-mkt]", el).forEach((b) => (b.onclick = () => { S.marketMkt = b.dataset.mkt; loadChart(el, true); }));
@@ -108,7 +102,7 @@
 
   function paint(el) {
     const set = (id, h) => { const x = $(id, el); if (x && x._h !== h) { x.innerHTML = h; x._h = h; } };
-    set("#mList", list()); set("#mDetail", detail()); set("#mLog", logBox());
+    set("#mList", list()); set("#mDetail", detail());
     $$("#mList [data-sym]", el).forEach((tr) => {
       const go = () => { S.marketSym = tr.dataset.sym; paint(el); loadChart(el); };
       tr.onclick = go; tr.onkeydown = (e) => { if (e.key === "Enter") go(); };
@@ -121,15 +115,14 @@
     async render(el) {
       chart = null; loadedKey = "";
       el.innerHTML = `<div class="row">
-          <section class="card w-side" id="mList" aria-label="币种列表"></section>
-          <section class="card w3" aria-label="K 线"><div id="mHead"></div><div class="chart lg" id="mChart"><div class="ph">加载 K 线…</div></div><div class="muted2" id="mSrc" style="font-size:.78rem"></div></section></div>
-        <div class="row"><section class="card w1" id="mDetail" aria-label="信号详情"></section><section class="card w2" id="mLog" aria-label="信号变化日志"></section></div>`;
+          <div class="w-side" style="display:flex;flex-direction:column;gap:var(--gap);min-width:0"><section class="card" id="mList" aria-label="币种"></section><section class="card" id="mDetail" aria-label="系统判断"></section></div>
+          <section class="card w3" style="flex-basis:560px" aria-label="K 线"><div id="mHead"></div><div class="chart lg" id="mChart"><div class="ph">加载 K 线…</div></div><div class="muted2" id="mSrc" style="font-size:.78rem"></div></section></div>`;
       if (!S.at) await Q.refreshCore();
       paint(el);
       loadChart(el);
       const b = Q.bot();
       if (b && (b.enabled || b.id === "main")) { await Q.signals(b.id); paint(el); }
-      else { $("#mDetail", el).innerHTML = '<h2>信号详情</h2><div class="empty">该机器人未启用，不计算信号</div>'; }
+      else { $("#mDetail", el).innerHTML = Q.head("系统判断") + '<div class="empty">这个机器人还没打开，打开后才会判断</div>'; }
     },
     async refresh(el) { const b = Q.bot(); if (b && (b.enabled || b.id === "main")) await Q.signals(b.id); paint(el); },
     tick(el, live) {
