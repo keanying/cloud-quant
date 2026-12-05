@@ -348,7 +348,8 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
     cfg = vol_scaled_cfg(cfg, book(cfg))
     st, rk = cfg["strategy"], cfg["risk"]
     venue = cfg["venue"]
-    xm = exec_market(st)
+    is_flow = st.get("kind") == "taker_flow"
+    xm = "perp" if is_flow else exec_market(st)
     need = max(st["lookback_bars"], st["slow_ma"] + st["atr_period"] + 5, int(st.get("trend_ma", 0) or 0) + 5,
                int(st.get("chop_n", 0) or 0) + 5)
     cn, cmax = int(st.get("chop_n", 0) or 0), float(st.get("chop_max", 50) or 50)
@@ -359,7 +360,12 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
         need = max(need, 400)  # 影子账本需要足够历史
     bk = book(cfg)
     syms = listed_symbols(cfg, bk)
-    frames, errs = mcache.many(venue, syms, st["interval"], need)
+    if is_flow:  # 主动量机器人只用永续 K 线（ATR 止损 / 价格），不拉现货
+        frames, errs = mcache.many(venue, syms, st["interval"], need, markets=("perp",))
+    else:
+        frames, errs = mcache.many(venue, syms, st["interval"], need)
+    if is_flow:
+        frames.setdefault("spot", {})
     sb = _short_breaker_state(frames, cfg)
     rg = _btc_regime_state(cfg)
     eq = bk.equity()
@@ -381,6 +387,12 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
             else:
                 rows.append({"symbol": sym, "error": err, "in_universe": sym in universe})
             continue
+        flow_detail = None
+        if is_flow and "perp" in ind:
+            # 主动买卖量机器人：用多周期主动量信号替换双均线信号（K 线只用于 ATR 止损和价格）
+            from . import flow as _flow
+            fs, flow_detail = _flow.signal_series(venue, sym, st, ind["perp"]["close_time"])
+            ind["perp"]["signal"] = fs.to_numpy()
         ssig = int(ind["spot"]["signal"].iloc[-1]) if "spot" in ind else 0
         psig = int(ind["perp"]["signal"].iloc[-1]) if "perp" in ind else 0
         sig = int(exec_signal([ssig], [psig], xm)[0])
@@ -414,7 +426,7 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
                 at = j.index.get_loc(hit[-1])
                 prev_sig = int(j["signal"].iloc[at - 1]) if at > 0 else None
         as_of = last["close_time"]
-        warn = [f"{m} 数据不可用：{errs.get(f'{sym}:{m}', 'K 线不足')}" for m in ("spot", "perp") if m not in ind]
+        warn = [f"{m} 数据不可用：{errs.get(f'{sym}:{m}', 'K 线不足')}" for m in (("perp",) if is_flow else ("spot", "perp")) if m not in ind]
         if xm == "perp" and "perp" not in ind:
             warn.append("多空都走永续：永续 K 线不可用，本标的暂不交易")
         if "spot" in ind and "perp" in ind and ind["spot"]["close_time"].iloc[-1] != ind["perp"]["close_time"].iloc[-1]:
@@ -438,6 +450,8 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
             "fetched_at": src.attrs.get("fetched_at", ""), "candle_cache": src.attrs.get("cache", ""),
             "error": "", "warning": "；".join(warn), "prev_signal": prev_sig,
         }
+        if flow_detail is not None:
+            row["flow"] = flow_detail
         px, kind = float(last["close"]), "bar_close"
         if with_quotes and mkt != "-":
             try:
@@ -521,7 +535,8 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
             row["stop_side"] = side
         else:
             entry = f"信号自 {row['signal_since'] or '数据起点'} 生效 → 下一个执行周期按最新{('现货价' if mkt == 'spot' else '标记价')}入场"
-            exit_ = f"止损 {z.stop_price:.6g}（{st['atr_stop_mult']}×ATR）；或收盘出现反向交叉时离场"
+            exit_ = (f"止损 {z.stop_price:.6g}（{st['atr_stop_mult']}×ATR）；或主动量综合分回到离场线 {st.get('flow_exit', 0):g} 时离场" if is_flow
+                     else f"止损 {z.stop_price:.6g}（{st['atr_stop_mult']}×ATR）；或收盘出现反向交叉时离场")
             state = "entry_pending"
             row["stop_source"] = "suggested"
             row["stop_side"] = side

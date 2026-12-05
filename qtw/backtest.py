@@ -24,7 +24,7 @@ from .risk import scale_to_room, size
 from .settings import taker_rate
 from .strategy import btc_regime_blocks_long, exec_market, exec_signal, name_vol_mult, port_vol_factor, indicators, market_of, side_of, trend_ok, chop_ok
 
-BARS_PER_YEAR = {"15m": 35040, "1h": 8760, "4h": 2190, "1d": 365}
+BARS_PER_YEAR = {"5m": 105120, "15m": 35040, "1h": 8760, "4h": 2190, "1d": 365}
 
 
 @dataclass

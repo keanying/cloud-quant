@@ -452,16 +452,16 @@ def signals(quotes: bool = True, bot: str = ""):
     sig["cycle"] = _signal_cycle_meta(cfg, sig)
     try:
         from . import signal_log
-        sig["signal_log"] = signal_log.recent(30)
+        sig["signal_log"] = signal_log.recent(30, engine.book(cfg).conn)
     except Exception as e:  # noqa: BLE001
         sig["signal_log"], sig["signal_log_error"] = [], str(e)[:200]
     return ok(sig)
 
 
 @app.get("/api/signals/log")
-def signals_log(limit: int = 50):
+def signals_log(limit: int = 50, bot: str = ""):
     from . import signal_log
-    return ok({"rows": signal_log.recent(max(1, min(500, int(limit))))})
+    return ok({"rows": signal_log.recent(max(1, min(500, int(limit))), engine.book(_cfg(bot)).conn)})
 
 
 def _signal_cycle_meta(cfg: dict, sig: dict) -> dict:
@@ -480,8 +480,8 @@ def _signal_cycle_meta(cfg: dict, sig: dict) -> dict:
 
 
 @app.get("/api/candles")
-def candles(symbol: str, bars: int = 300, market: str = "spot"):
-    cfg = S.load()
+def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = ""):
+    cfg = _cfg(bot)
     st = cfg["strategy"]
     if market not in ("spot", "perp"):
         raise HTTPException(400, "market 只能是 spot 或 perp")
@@ -490,9 +490,17 @@ def candles(symbol: str, bars: int = 300, market: str = "spot"):
         df = mcache.candles(cfg["venue"], symbol.upper(), st["interval"], bars, market)
     except MarketDataError as e:
         raise HTTPException(502, f"行情获取失败：{e}") from e
-    ind = indicators(df, st["fast_ma"], st["slow_ma"], st["atr_period"], st.get("confirm_bars", 1))
+    ind = indicators(df, st["fast_ma"], st["slow_ma"], st["atr_period"], st.get("confirm_bars", 1), st.get("trend_ma", 0))
+    is_flow = st.get("kind") == "taker_flow"
+    flow_detail = None
+    if is_flow:
+        from . import flow
+        fs, flow_detail = flow.signal_series(cfg["venue"], symbol.upper(), st, ind["close_time"])
+        ind["signal"] = fs.to_numpy()
+        ind["sma_fast"] = ind["sma_slow"] = ind["trend_ma"] = float("nan")
+        ch0 = ind["signal"].ne(ind["signal"].shift(1)) & ind["signal"].shift(1).notna()
     t = ((ind["open_time"] - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(seconds=1)).astype(int).tolist()
-    ch = ind["signal"].ne(ind["signal"].shift(1)) & ind["sma_slow"].notna() & ind["signal"].shift(1).notna()
+    ch = ch0 if is_flow else ind["signal"].ne(ind["signal"].shift(1)) & ind["sma_slow"].notna() & ind["signal"].shift(1).notna()
     markers = [{"time": int(t[i]), "signal": int(ind["signal"].iloc[i])} for i in range(len(ind)) if ch.iloc[i] and i > 0]
     return ok({"symbol": symbol.upper(), "venue": cfg["venue"], "interval": st["interval"], "market": market,
                "data_source": df.attrs.get("data_source"), "source_host": df.attrs.get("source_host"),
@@ -501,7 +509,9 @@ def candles(symbol: str, bars: int = 300, market: str = "spot"):
                            for i, r in enumerate(ind.itertuples())],
                "fast": [{"time": int(t[i]), "value": v} for i, v in enumerate(ind["sma_fast"]) if not pd.isna(v)],
                "slow": [{"time": int(t[i]), "value": v} for i, v in enumerate(ind["sma_slow"]) if not pd.isna(v)],
-               "markers": markers})
+               "trend": [{"time": int(t[i]), "value": v} for i, v in enumerate(ind["trend_ma"]) if not pd.isna(v)],
+               "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": st.get("trend_ma", 0),
+               "kind": st.get("kind", "dual_ma"), "flow": flow_detail, "markers": markers})
 
 
 # ---------------- 纸面 / 自动交易 ----------------
@@ -576,7 +586,7 @@ def _bot_summary(cfg_all: dict, bid: str) -> dict:
            "paper_only": bid != "main", "interval": st["interval"], "exec_market": st.get("exec_market", "perp"),
            "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": st.get("trend_ma", 0),
            "atr_stop_mult": st["atr_stop_mult"], "btc_regime_ma": st.get("btc_regime_ma", 0),
-           "btc_regime_interval": st.get("btc_regime_interval") or st["interval"],
+           "btc_regime_interval": st.get("btc_regime_interval") or st["interval"], "kind": st.get("kind", "dual_ma"),
            "starting_equity": c["risk"]["starting_equity_usdt"], "validated": bid == "main",
            "worker": (worker.status().get("bots") or {}).get(bid, {})}
     if bid != "main" and not enabled and not engine.bot_db_path(bid).exists():
@@ -629,27 +639,30 @@ def bot_ctl(bot: str, action: str):
 @app.post("/api/paper/reset")
 def paper_reset(bot: str = ""):
     cfg = _cfg(bot)
-    if worker.status()["running"]:
-        raise HTTPException(409, "请先停止自动交易")
+    bid = engine.bot_of(cfg)
+    # 停用的附加机器人不在 worker 里跑，可以单独重置；主策略 / 运行中的机器人需先停止自动交易
+    in_worker = bid == "main" or bid in S.bot_ids(S.load())
+    if worker.status()["running"] and in_worker:
+        raise HTTPException(409, "请先停止自动交易（或先停用这个机器人）")
     engine.book(cfg).reset(cfg["risk"]["starting_equity_usdt"])
     engine.export_paper_csv(cfg)
     return ok({"reset": True})
 
 
 @app.get("/api/fills")
-def fills():
-    return ok(list(reversed(engine.book().fills())))
+def fills(bot: str = ""):
+    return ok(list(reversed(engine.book(_cfg(bot)).fills())))
 
 
 @app.get("/api/orders")
-def orders():
-    return ok(engine.book().orders(300))
+def orders(bot: str = ""):
+    return ok(engine.book(_cfg(bot)).orders(300))
 
 
 @app.get("/api/trades")
-def trades():
+def trades(bot: str = ""):
     """Round-trip paper trade records (entry/exit paired). Newest first."""
-    return ok(list(reversed(engine.book().trade_records())))
+    return ok(list(reversed(engine.book(_cfg(bot)).trade_records())))
 
 
 # ---------------- 设置 / 密钥 ----------------
@@ -666,9 +679,9 @@ def put_settings(patch: dict = Body(...)):
         cur = S.load()
         want = str(patch.get("venue") or "").lower()
         if want in ("okx", "gate") and want != cur.get("venue"):
-            bk = engine.book(cur)
-            if bk.positions:
-                n = len(bk.positions)
+            n = sum(len(engine.book(S.bot_cfg(cur, b)).positions) for b in S.bot_ids(cur, enabled_only=False)
+                    if b == "main" or engine.bot_db_path(b).exists())
+            if n:
                 raise HTTPException(
                     409,
                     f"当前有 {n} 个纸面持仓，不能切换行情源。请先平仓（紧急停止）或重置账本后再切换 OKX / Gate。",
@@ -748,13 +761,27 @@ def _bt_payload(run: dict, eqdf: pd.DataFrame, trades: pd.DataFrame) -> dict:
 
 @app.post("/api/backtest")
 def backtest(body: dict = Body(default={})):
-    cfg = S.load()
+    base = S.load()
+    bot = str(body.get("bot") or "main")
+    try:
+        cfg = S.bot_cfg(base, bot)
+    except KeyError as e:
+        raise HTTPException(404, f"没有这个机器人：{bot}") from e
+    cfg = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    cfg["bots"] = {}
     if body.get("venue") in ("okx", "gate"):
         cfg["venue"] = body["venue"]
-    for k in ("fast_ma", "slow_ma", "atr_stop_mult", "confirm_bars", "exec_market"):
-        if body.get(k) is not None:
+    for k in ("interval", "fast_ma", "slow_ma", "atr_stop_mult", "confirm_bars", "exec_market", "trend_ma",
+              "btc_regime_ma", "tp_r", "rebalance_band", "port_vol_target", "name_vol_target", "chop_n",
+              "flow_entry", "flow_exit", "flow_min_agree", "flow_smooth", "flow_z_lookback", "flow_tfs"):
+        if body.get(k) is not None and body.get(k) != "":
             cfg["strategy"][k] = body[k]
-    cfg = S.validate(cfg)
+    try:
+        cfg = S.validate(cfg)
+    except (ValueError, KeyError, TypeError) as e:
+        raise HTTPException(400, str(e)) from e
+    if cfg["strategy"].get("kind") == "taker_flow":
+        return _flow_backtest(cfg, int(body.get("days") or 30))
     bars = int(body.get("bars", 1500))
     bars = max(cfg["strategy"]["slow_ma"] + 50, min(5000, bars))
     if not _bt_lock.acquire(blocking=False):
@@ -768,26 +795,45 @@ def backtest(body: dict = Body(default={})):
         except ValueError as e:
             raise HTTPException(502, f"{e}；行情错误：{errs}") from e
         prov = mcache.data_provenance(frames)
-        created = iso(utcnow())
         summ = {**res["summary"], "venue": cfg["venue"], **prov, "bars_requested": bars,
                 "data_errors": "; ".join(f"{k}: {v}" for k, v in errs.items())}
         eqdf, tr = res["equity"], res["trades"]
-        with db.tx() as c:
-            cur = c.execute("INSERT INTO backtest_runs(created_at,venue,data_source,fetched_at,params,summary) VALUES(?,?,?,?,?,?)",
-                            (created, cfg["venue"], prov["data_source"], prov["fetched_at"],
-                             db.dumps({"strategy": cfg["strategy"], "risk": cfg["risk"], "fees": cfg["fees"],
-                                       "symbols": cfg["symbols"], "bars": bars}), db.dumps(clean(summ))))
-            run_id = cur.lastrowid
-            c.executemany("INSERT INTO backtest_equity VALUES(?,?,?,?,?,?,?)",
-                          [(run_id, r.time, r.equity, r.drawdown, r.gross_exposure, r.net_exposure, int(r.positions))
-                           for r in eqdf.itertuples()])
-            cols = ["symbol", "market", "side", "entry_time", "entry_price", "qty", "notional_usdt", "stop_price", "exit_time",
-                    "exit_price", "exit_reason", "pnl_usdt", "fees_usdt", "return_pct", "bars_held", "status"]
-            c.executemany(f"INSERT INTO backtest_trades(run_id,seq,{','.join(cols)}) VALUES({','.join('?' * (len(cols) + 2))})",
-                          [(run_id, i, *[clean(getattr(r, k)) for k in cols]) for i, r in enumerate(tr.itertuples())])
-        _export_bt(run_id, summ, eqdf, tr, cfg["venue"], prov)
-        return ok(_bt_payload({"run_id": run_id, "summary": {**summ, "run_id": run_id}, "created_at": created,
-                               "data_errors": errs}, eqdf, tr))
+        return ok(_store_bt(cfg, summ, eqdf, tr, prov, errs, {"bars": bars}))
+    finally:
+        _bt_lock.release()
+
+
+def _store_bt(cfg, summ, eqdf, tr, prov, errs, extra) -> dict:
+    created = iso(utcnow())
+    with db.tx() as c:
+        cur = c.execute("INSERT INTO backtest_runs(created_at,venue,data_source,fetched_at,params,summary) VALUES(?,?,?,?,?,?)",
+                        (created, summ.get("venue", cfg["venue"]), prov["data_source"], prov["fetched_at"],
+                         db.dumps({"strategy": cfg["strategy"], "risk": cfg["risk"], "fees": cfg["fees"],
+                                   "symbols": cfg["symbols"], **extra}), db.dumps(clean(summ))))
+        run_id = cur.lastrowid
+        c.executemany("INSERT INTO backtest_equity VALUES(?,?,?,?,?,?,?)",
+                      [(run_id, r.time, r.equity, r.drawdown, r.gross_exposure, r.net_exposure, int(r.positions))
+                       for r in eqdf.itertuples()])
+        cols = ["symbol", "market", "side", "entry_time", "entry_price", "qty", "notional_usdt", "stop_price", "exit_time",
+                "exit_price", "exit_reason", "pnl_usdt", "fees_usdt", "return_pct", "bars_held", "status"]
+        c.executemany(f"INSERT INTO backtest_trades(run_id,seq,{','.join(cols)}) VALUES({','.join('?' * (len(cols) + 2))})",
+                      [(run_id, i, *[clean(getattr(r, k)) for k in cols]) for i, r in enumerate(tr.itertuples())])
+    _export_bt(run_id, summ, eqdf, tr, summ.get("venue", cfg["venue"]), prov)
+    return _bt_payload({"run_id": run_id, "summary": {**summ, "run_id": run_id}, "created_at": created, "data_errors": errs}, eqdf, tr)
+
+
+def _flow_backtest(cfg: dict, days: int):
+    """多周期主动买卖量回测：Gate 官方 5m 永续 K 线 + contract_stats 主动量（最近约 34 天；1m 无公开历史，不含）。"""
+    from . import flow
+    if not _bt_lock.acquire(blocking=False):
+        raise HTTPException(409, "已有回测在运行")
+    try:
+        try:
+            res = flow.backtest(cfg, days)
+        except (ValueError, MarketDataError) as e:
+            raise HTTPException(502, str(e)) from e
+        summ = {**res["summary"], **res["provenance"], "data_errors": "; ".join(f"{k}: {v}" for k, v in res["errors"].items())}
+        return ok(_store_bt(cfg, summ, res["equity"], res["trades"], res["provenance"], res["errors"], {"days": days}))
     finally:
         _bt_lock.release()
 
@@ -901,10 +947,13 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC_DIR / "index.html")
+    """单页前端（浅色鼠尾草绿 v3）：首页 / 自动交易 / 行情信号 / 回测 / 持仓成交 / 风控策略 / API 与实盘 / 帮助。"""
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/autotrade")
-def autotrade_page():
-    """v2 浅色「量化自动交易」页（多机器人 · 全天多空 · 实时止损）。"""
-    return FileResponse(STATIC_DIR / "v2" / "autotrade.html")
+@app.get("/classic")
+def legacy_paths():
+    """旧链接兼容：统一跳到新前端。"""
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse("/#/auto")

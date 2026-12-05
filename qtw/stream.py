@@ -73,7 +73,7 @@ OKX_PUBLIC = ["wss://ws.okx.com/ws/v5/public"]
 OKX_BUSINESS = ["wss://ws.okx.com/ws/v5/business"]
 GATE_SPOT = ["wss://api.gateio.ws/ws/v4/"]
 GATE_FUT = ["wss://fx-ws.gateio.ws/v4/ws/usdt"]
-OKX_BAR = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1Dutc"}
+OKX_BAR = {"5m": "5m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1Dutc"}
 STALE_SEC = 20
 # After the last WS quote, keep mode as ws/recovering this long so a reconnect
 # storm (sockets flap, REST briefly fills marks) does not flash "rest" in health/UI.
@@ -752,6 +752,14 @@ def apply_okx_candle_message(m, url, interval, inst_map) -> int:
     return n
 
 
+def _flow_trade(venue, sym, side, sz, ts) -> None:
+    try:
+        from . import flow
+        flow.on_trade(venue, sym, str(side or ""), float(sz or 0), int(float(ts or 0)))
+    except (TypeError, ValueError):
+        pass
+
+
 def _okx_tasks(symbols, interval):
     spot = [f"{s[:-4]}-USDT" for s in symbols]
     swap = [f"{s[:-4]}-USDT-SWAP" for s in symbols]
@@ -760,6 +768,8 @@ def _okx_tasks(symbols, interval):
 
     def sub_pub():
         args = [{"channel": "tickers", "instId": x} for x in spot] + [{"channel": "mark-price", "instId": x} for x in swap]
+        # 永续逐笔成交：给多周期主动买卖量策略汇总 1m 主动买 / 卖量（官方没有 1m 统计接口）
+        args += [{"channel": "trades", "instId": x} for x in swap]
         return [json.dumps({"op": "subscribe", "args": args})]
 
     def sub_bus():
@@ -778,6 +788,8 @@ def _okx_tasks(symbols, interval):
                 _put(Quote(sym, "spot", float(d["last"]), "last", _ms(d["ts"]), "OKX", _host(url), "okx_public_ws", iso(utcnow())))
             elif arg.get("channel") == "mark-price" and mkt == "perp":
                 _put(Quote(sym, "perp", float(d["markPx"]), "mark", _ms(d["ts"]), "OKX", _host(url), "okx_public_ws", iso(utcnow())))
+            elif arg.get("channel") == "trades" and mkt == "perp":
+                _flow_trade("okx", sym, d.get("side"), d.get("sz"), d.get("ts"))
         if m.get("event") == "error":
             _conn_state("okx_public", last_error=str(m)[:200])
 
@@ -803,6 +815,8 @@ def _gate_tasks(symbols, interval):
             out = [json.dumps({"time": t, "channel": f"{prefix}.tickers", "event": "subscribe", "payload": pairs})]
             out += [json.dumps({"time": t, "channel": f"{prefix}.candlesticks", "event": "subscribe", "payload": [interval, p]})
                     for p in pairs]
+            if prefix == "futures":  # 永续逐笔成交 → 1m 主动买卖量
+                out.append(json.dumps({"time": t, "channel": "futures.trades", "event": "subscribe", "payload": pairs}))
             return out
         return f
 
@@ -825,6 +839,12 @@ def _gate_tasks(symbols, interval):
                         _put(Quote(sym, "spot", float(r["last"]), "last", ts, "Gate", _host(url), "gate_public_ws", iso(utcnow())))
                     elif r.get("mark_price"):
                         _put(Quote(sym, "perp", float(r["mark_price"]), "mark", ts, "Gate", _host(url), "gate_public_ws", iso(utcnow())))
+            elif ch == "futures.trades":
+                for r in res if isinstance(res, list) else [res]:
+                    sym = rev.get(r.get("contract"))
+                    sz = float(r.get("size") or 0)
+                    if sym and sz:
+                        _flow_trade("gate", sym, "buy" if sz > 0 else "sell", abs(sz), r.get("create_time_ms") or int(float(r.get("create_time") or 0) * 1000))
             elif ch == f"{prefix}.candlesticks":
                 for r in res if isinstance(res, list) else [res]:
                     n = r.get("n", "")

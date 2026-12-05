@@ -20,6 +20,8 @@ DEFAULTS: dict[str, Any] = {
     "symbols": ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "AVAXUSDT"],
     "strategy": {
         "rule_id": "dual_ma_trend_4h_v1",
+        # 策略类型：dual_ma = 双均线趋势（主策略）；taker_flow = 多周期合约主动买卖量（只给附加机器人用，见 qtw/flow.py）
+        "kind": "dual_ma",
         "interval": "4h",
         # 2026-12-05：执行市场。perp = 多空都在 USDT 永续（1 倍保证金，信号只看永续 K 线，纸面按官方资金费率记资金费）；
         # split = 旧版「多=现货、空=永续」，信号 = combine(现货, 永续)。旧版现货持仓在切换后仍按原市场离场。
@@ -117,6 +119,20 @@ DEFAULTS: dict[str, Any] = {
                          "port_vol_lookback": 720, "name_vol_lookback": 480, "lookback_bars": 200},
             "risk": {"starting_equity_usdt": 1000.0},
         },
+        # 2026-12-05：多周期合约主动买卖量。1m/5m/10m/15m/30m/1h/4h/1d 的永续主动买 / 卖量不平衡 z 分数加权成综合分，
+        # 5m 收盘决策、多空都走 USDT 永续、ATR 止损。未经长历史样本外验证，默认关闭、只跑纸面（公式见 qtw/flow.py）
+        "flow": {
+            "name": "多周期主动买卖量",
+            "enabled": False,
+            "strategy": {"rule_id": "taker_flow_mtf_v1", "kind": "taker_flow", "interval": "5m", "fast_ma": 2, "slow_ma": 3,
+                         "trend_ma": 0, "btc_regime_ma": 0, "confirm_bars": 1, "atr_stop_mult": 4.0, "rebalance_band": 0,
+                         "port_vol_target": 0, "name_vol_target": 0, "chop_n": 0, "tp_r": 0, "lookback_bars": 120,
+                         "flow_tfs": ["1m", "5m", "10m", "15m", "30m", "1h", "4h", "1d"],
+                         "flow_weights": {"1m": 1, "5m": 1, "10m": 1, "15m": 1, "30m": 1, "1h": 1, "4h": 1, "1d": 1},
+                         "flow_smooth": 12, "flow_z_lookback": 48, "flow_entry": 0.65, "flow_exit": 0.0,
+                         "flow_min_agree": 0.75, "flow_min_tfs": 4},
+            "risk": {"starting_equity_usdt": 1000.0},
+        },
     },  # 7×24 纸面自动交易（服务运行即运行；紧急停止会关闭）
     "live": {
         "mode": "paper",  # paper | live
@@ -181,8 +197,14 @@ def validate(s: dict) -> dict:
             s["fees"][k] = float(s["fees"][k])
             if not 0 <= s["fees"][k] <= 100:
                 raise ValueError("手续费需在 0–100 bps 之间")
-    if st["interval"] not in ("15m", "1h", "4h", "1d"):
-        raise ValueError("K 线周期只支持 15m / 1h / 4h / 1d")
+    if st["interval"] not in ("5m", "15m", "1h", "4h", "1d"):
+        raise ValueError("K 线周期只支持 5m / 15m / 1h / 4h / 1d")
+    st["kind"] = str(st.get("kind", "dual_ma") or "dual_ma")
+    if st["kind"] not in ("dual_ma", "taker_flow"):
+        raise ValueError("策略类型只能是 dual_ma（双均线）或 taker_flow（多周期主动买卖量）")
+    if st["kind"] == "dual_ma" and st["interval"] == "5m":
+        raise ValueError("双均线策略不支持 5m 周期（只有主动买卖量策略用 5m 决策）")
+    _validate_flow(st)
     st["exec_market"] = str(st.get("exec_market", "perp") or "perp")
     if st["exec_market"] not in ("perp", "split"):
         raise ValueError("执行市场只能是 perp（多空都走永续）或 split（多=现货、空=永续）")
@@ -270,6 +292,15 @@ def validate(s: dict) -> dict:
         b["enabled"] = bool(b.get("enabled", False))
         validate_bot(s, bid)  # 合并后的有效配置也必须通过同一套风控校验
     return s
+
+
+def _validate_flow(st: dict) -> None:
+    if st.get("kind") != "taker_flow":
+        return
+    from . import flow
+    flow.validate(st)
+    if st["interval"] != "5m":
+        raise ValueError("主动买卖量策略固定用 5m 收盘决策")
 
 
 def bot_cfg(s: dict, bot: str | None) -> dict:
