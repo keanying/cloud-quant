@@ -4,7 +4,7 @@
 它会自动：
   1. 首次运行时创建虚拟环境 .venv 并安装依赖（国内网络失败会自动换清华镜像重试）；
   2. 检测能否连上 OKX，连不上时自动寻找本机代理（Clash 7890 / 7897、v2rayN 10809 等）；
-  3. 启动服务，并自动用浏览器打开新版首页（量化自动交易）；
+  3. 启动服务，并自动用浏览器打开首页；
   4. 已经在运行就只打开页面，不会重复启动。
 
 关掉这个窗口 = 停止服务（自动交易也会停止）。默认纸面模式，不会下真实订单。
@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -23,7 +24,7 @@ from pathlib import Path
 
 # ======================= 可改设置 =======================
 PORT = 8787                 # 页面端口；被占用时改成别的，比如 9000
-OPEN_PAGE = "/"             # 启动后打开的页面："/" 新版量化自动交易首页，"/classic" 旧版控制台
+OPEN_PAGE = "/"             # 启动后打开的页面："/" 首页，"/#/auto" 量化自动交易
 PROXY = ""                  # 代理："" = 自动检测；"none" = 强制直连；或填 "http://127.0.0.1:7890"
 OPEN_BROWSER = True         # 启动后是否自动打开浏览器
 # =======================================================
@@ -31,11 +32,22 @@ OPEN_BROWSER = True         # 启动后是否自动打开浏览器
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / ".venv"
 VENV_PY = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-HOST = "0.0.0.0"
-URL = f"http://{HOST}:{PORT}"
+HOST = "0.0.0.0"           # 监听地址："0.0.0.0" = 局域网其他设备也能打开；"127.0.0.1" = 只允许本机
+# 浏览器 / 健康检查始终走本机地址（http://0.0.0.0 在 Windows 浏览器里打不开）
+URL = f"http://{'127.0.0.1' if HOST in ('0.0.0.0', '::', '') else HOST}:{PORT}"
 MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 NEEDED = "import fastapi, uvicorn, pandas, numpy, requests, yaml, cryptography, websockets, httpx"
 COMMON_PROXY_PORTS = (7890, 7897, 10809, 10808, 1080, 8889, 20171)
+
+
+def lan_ip() -> str:
+    """本机局域网 IP（UDP connect 不发包，只用来选出出口网卡）。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect(("10.255.255.255", 1))
+            return u.getsockname()[0]
+    except OSError:
+        return "本机IP"
 
 
 def say(msg: str = "") -> None:
@@ -181,6 +193,8 @@ def serve() -> None:
                 say("")
                 say("=" * 60)
                 say(f"  QTW 已启动：{URL}{OPEN_PAGE}")
+                if HOST in ("0.0.0.0", "::", ""):
+                    say(f"  局域网访问：http://{lan_ip()}:{PORT}/  （页面没有登录，同一网络里的人都能操作，只在可信网络使用）")
                 say("  默认纸面模式，不会下真实订单。")
                 say("  关闭本窗口（或按 Ctrl+C）即停止服务和自动交易。")
                 say("=" * 60)
