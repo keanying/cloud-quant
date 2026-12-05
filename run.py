@@ -31,7 +31,7 @@ OPEN_BROWSER = True         # 启动后是否自动打开浏览器
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / ".venv"
 VENV_PY = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-HOST = "127.0.0.1"
+HOST = "0.0.0.0"
 URL = f"http://{HOST}:{PORT}"
 MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 NEEDED = "import fastapi, uvicorn, pandas, numpy, requests, yaml, cryptography, websockets, httpx"
