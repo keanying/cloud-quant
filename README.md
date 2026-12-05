@@ -10,6 +10,16 @@
 
 ## 一键启动
 
+**最简单：双击 `run.py`**（Windows 上若双击打开的是编辑器，就双击 `run.bat`）。不需要命令行，它会：
+
+1. 首次运行自动创建 `.venv` 并安装依赖（默认源失败会自动换清华镜像重试）；
+2. 检测能否直连 OKX，连不上时自动尝试本机代理（Clash 7890 / 7897、v2rayN 10809 等）；
+3. 启动服务并用浏览器打开「量化自动交易」页面 `http://127.0.0.1:8787/autotrade`；已在运行则只打开页面。
+
+关掉窗口即停止服务。端口、打开哪个页面、代理地址都在 `run.py` 顶部「可改设置」里（用记事本改）。默认纸面模式，不下真实订单。需要 Python 3.10+（python.org 安装时勾选 “Add python.exe to PATH”）。
+
+命令行方式（Linux / macOS / Git Bash）：
+
 ```bash
 cd /workspace/quant-trading-web
 ./start.sh            # 首次自动创建 .venv 并安装依赖；若已在跑则幂等退出
