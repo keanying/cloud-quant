@@ -51,6 +51,24 @@ class GatePublic:
             df["open_time"] = pd.to_datetime(df["open_time"], unit="s", utc=True)
         return self._tag(finalize(df, interval).tail(limit).reset_index(drop=True), market)
 
+    def forming(self, symbol: str, interval: str, market: str = "perp") -> dict | None:
+        """交易所返回的当前未收盘 K 线，只用于图表最后一根的实时显示。"""
+        step = INTERVAL_MS[interval] // 1000
+        now = int(time.time())
+        if market == "spot":
+            data = self.http.get("/spot/candlesticks", {"currency_pair": pair(symbol), "interval": interval, "limit": 1})
+            for r in data or []:
+                if len(r) >= 8 and str(r[7]).lower() == "false":
+                    return {"time": int(r[0]), "open": float(r[5]), "high": float(r[3]), "low": float(r[4]), "close": float(r[2]), "qv": float(r[1])}
+            return None
+        data = self.http.get("/futures/usdt/candlesticks", {"contract": pair(symbol), "interval": interval, "limit": 1})
+        for r in data or []:
+            t = int(r["t"])
+            if t + step > now:
+                return {"time": t, "open": float(r["o"]), "high": float(r["h"]), "low": float(r["l"]), "close": float(r["c"]),
+                        "qv": float(r["sum"]) if r.get("sum") not in (None, "") else None}
+        return None
+
     def _tag(self, df, market):
         from qtw.timeutil import iso, utcnow
         df.attrs.update(venue=self.venue.lower(), market=market, data_source=self.data_source,

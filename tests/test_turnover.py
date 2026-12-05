@@ -36,3 +36,25 @@ def test_finalize_keeps_quote_volume_when_present():
     assert out["quote_volume"].iloc[0] == 100.5 and pd.isna(out["quote_volume"].iloc[1])
     plain = base.finalize(df.drop(columns=["quote_volume"]), "1m")
     assert list(plain.columns) == base.CANDLE_COLS
+
+
+def test_forming_endpoint_returns_exchange_candle_and_validates(monkeypatch):
+    from fastapi.testclient import TestClient
+    from qtw import app as A
+    from qtw.market import base as B
+
+    calls = []
+
+    class Fake:
+        def forming(self, symbol, interval, market):
+            calls.append((symbol, interval, market))
+            return {"time": 1700000000, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "qv": 10.0}
+
+    monkeypatch.setattr(B, "get_client", lambda venue: Fake())
+    A._FORMING.clear()
+    c = TestClient(A.app)
+    r = c.get("/api/candles/forming?symbol=ethusdt&interval=1h&market=perp")
+    assert r.status_code == 200 and r.json()["candle"]["close"] == 1.5
+    c.get("/api/candles/forming?symbol=ETHUSDT&interval=1h&market=perp")
+    assert calls == [("ETHUSDT", "1h", "perp")]  # 2 秒内走缓存
+    assert c.get("/api/candles/forming?symbol=ETHUSDT&interval=7m").status_code == 400

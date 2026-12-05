@@ -62,6 +62,16 @@ class OkxPublic:
         df = finalize(df, interval).tail(limit).reset_index(drop=True)
         return self._tag(df, market)
 
+    def forming(self, symbol: str, interval: str, market: str = "perp") -> dict | None:
+        """交易所返回的当前未收盘 K 线（confirm=0），只用于图表最后一根的实时显示。"""
+        inst = spot_id(symbol) if market == "spot" else swap_id(symbol)
+        rows = self._data("/api/v5/market/candles", {"instId": inst, "bar": BAR[interval], "limit": 1})
+        for r in rows:
+            if len(r) >= 9 and str(r[8]) == "0":
+                return {"time": int(r[0]) // 1000, "open": float(r[1]), "high": float(r[2]), "low": float(r[3]),
+                        "close": float(r[4]), "qv": float(r[7]) if r[7] not in (None, "") else None}
+        return None
+
     def _tag(self, df, market):
         from qtw.timeutil import iso, utcnow
         df.attrs.update(venue=self.venue.lower(), market=market, data_source=self.data_source,

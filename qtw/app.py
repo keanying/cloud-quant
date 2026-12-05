@@ -487,6 +487,32 @@ def _num(v):
     return None if math.isnan(f) else f
 
 
+_FORMING: dict = {}
+
+
+@app.get("/api/candles/forming")
+def candles_forming(symbol: str, interval: str, market: str = "perp"):
+    """当前还没收盘的那根 K 线（交易所 REST 原样数据，2 秒缓存）。只用于图表实时显示，不参与信号。"""
+    from .market.base import INTERVAL_MS, get_client
+    if interval not in INTERVAL_MS or market not in ("spot", "perp"):
+        raise HTTPException(400, "interval / market 无效")
+    venue = S.load()["venue"]
+    key = (venue, symbol.upper(), interval, market)
+    hit = _FORMING.get(key)
+    now = datetime.now(timezone.utc).timestamp()
+    if hit and now - hit[0] < 2:
+        return ok(hit[1])
+    try:
+        c = get_client(venue).forming(symbol.upper(), interval, market)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"行情获取失败：{e}") from e
+    out = {"symbol": symbol.upper(), "interval": interval, "market": market, "venue": venue, "candle": c}
+    if len(_FORMING) > 500:
+        _FORMING.clear()
+    _FORMING[key] = (now, out)
+    return ok(out)
+
+
 @app.get("/api/candles")
 def candles(symbol: str, bars: int = 300, market: str = "perp", bot: str = "", interval: str = ""):
     """K 线。interval 为空 = 机器人的策略周期（带均线和信号标记）；

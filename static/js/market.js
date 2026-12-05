@@ -4,6 +4,42 @@
   const { tip, $, $$, esc, fin, f2, fp, pct, sgn, spct, ud, shT, coin, symCell, sideTag, stateTag, MKT, S } = Q;
   let chart = null, cs = null, lastBar = 0, loadedKey = "", liveAt = 0;
   const qvMap = new Map(); // K 线时间 → 成交额（USDT）
+  let lastClosed = 0, formBusy = false, formAt = 0, resyncT = null, formBar = null, rolled = 0, tries = 0;
+  const bar = (c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close });
+
+  /** 把最后一根（还没收盘的）K 线更新成交易所的最新数据；进入新的一根时，稍后整段重对一次已收盘的 K 线。 */
+  function applyForming(c, el) {
+    if (!cs || !c || c.time < lastBar || ![c.open, c.high, c.low, c.close].every(fin)) return;
+    if (c.time > lastBar && lastBar > lastClosed) { rolled = lastBar; tries = 0; clearTimeout(resyncT); resyncT = setTimeout(() => resync(el), 8000); }
+    try { cs.update(bar(c)); formBar = bar(c); lastBar = c.time; if (c.qv != null) qvMap.set(c.time, c.qv); } catch (_) { /* 时间回退时忽略 */ }
+  }
+
+  /** 没有 WebSocket K 线推送的周期：每 3 秒向交易所要一次当前这根 K 线。 */
+  async function pollForming(el) {
+    if (!cs || formBusy || Date.now() - formAt < 2800 || Date.now() - liveAt < 10000) return;
+    formBusy = true; formAt = Date.now();
+    const key = loadedKey;
+    try {
+      const d = await Q.api(`/api/candles/forming?symbol=${encodeURIComponent(sel())}&interval=${iv()}&market=${mkt()}`);
+      if (key === loadedKey) applyForming(d.candle, el);
+    } catch (_) { /* 下次再试 */ } finally { formBusy = false; }
+  }
+
+  /** 新的一根开始后，用已收盘数据替换上一根（实时拼出来的可能差最后几秒）。 */
+  async function resync(el) {
+    const key = loadedKey;
+    try {
+      const d = await Q.api(`/api/candles?symbol=${encodeURIComponent(sel())}&market=${mkt()}&bars=400&interval=${iv()}&${Q.botQ()}`);
+      if (key !== loadedKey || !cs || !d.candles.length) return;
+      const closed = d.candles, last = closed[closed.length - 1].time;
+      // 交易所刚收盘的那根还没发布：过一会儿再对，先保留实时拼出来的那根
+      if (last < rolled) { if (++tries < 6) resyncT = setTimeout(() => resync(el), 15000); return; }
+      closed.forEach((c) => qvMap.set(c.time, c.qv));
+      const data = closed.map(bar);
+      cs.setData(formBar && formBar.time > last ? [...data, formBar] : data);
+      lastClosed = last; lastBar = Math.max(last, formBar && formBar.time > last ? formBar.time : 0);
+    } catch (_) { /* 下次再试 */ }
+  }
   const IVS = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 
   /** 当前机器人的币种：信号行 → 机器人自己的列表 → 全局列表，再加上手里还拿着的币。 */
@@ -81,6 +117,7 @@
     cs.setData(d.candles.map(({ time, open, high, low, close }) => ({ time, open, high, low, close })));
     lastBar = d.candles.length ? d.candles[d.candles.length - 1].time : 0;
     qvMap.clear(); d.candles.forEach((c) => qvMap.set(c.time, c.qv));
+    lastClosed = lastBar; formBar = null; formAt = 0; pollForming(el);
     hoverBox(box, d.symbol, d.interval);
     if (d.fast.length) chart.addLineSeries({ color: "#8FA897", lineWidth: 2, title: `SMA${d.fast_ma}`, priceLineVisible: false, lastValueVisible: false }).setData(d.fast);
     if (d.slow.length) chart.addLineSeries({ color: "#1F2421", lineWidth: 2, title: `SMA${d.slow_ma}`, priceLineVisible: false, lastValueVisible: false }).setData(d.slow);
@@ -161,6 +198,7 @@
       if (!S.at) await Q.refreshCore();
       paint(el);
       loadChart(el);
+      Q.every(3000, () => pollForming(el));
       const b = Q.bot();
       if (b && (b.enabled || b.id === "main")) { await Q.signals(b.id); paint(el); }
       else { $("#mDetail", el).innerHTML = Q.head("系统判断") + '<div class="empty">这个机器人还没打开，打开后才会判断</div>'; }
@@ -181,8 +219,8 @@
       Q.paintPx(el);
       if (!cs || mkt() !== "perp" && mkt() !== "spot") return;
       const f = live && live.forming && live.forming[`${iv()}:${sel()}:${mkt()}`];
-      if (f && f.time >= lastBar && [f.open, f.high, f.low, f.close].every(fin)) { try { cs.update({ time: f.time, open: f.open, high: f.high, low: f.low, close: f.close }); lastBar = f.time; liveAt = Date.now(); if (f.qv != null) qvMap.set(f.time, f.qv); } catch (_) { /* 时间回退时忽略 */ } }
+      if (f && f.time >= lastBar && [f.open, f.high, f.low, f.close].every(fin)) { try { applyForming(f, el); liveAt = Date.now(); } catch (_) { /* 时间回退时忽略 */ } }
     },
-    destroy() { chart = null; cs = null; },
+    destroy() { chart = null; cs = null; clearTimeout(resyncT); },
   };
 })();
