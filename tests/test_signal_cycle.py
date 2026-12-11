@@ -50,7 +50,7 @@ def _drive(monkeypatch, state):
     routed = []
     monkeypatch.setattr(engine, "compute_signals", fake_signals)
     monkeypatch.setattr(engine, "_quote", fake_quote)
-    monkeypatch.setattr(engine, "_route", lambda cfg, s, m, a, q, p: routed.append((s, m, a, q)) or "paper_filled")
+    monkeypatch.setattr(engine, "_route", lambda cfg, s, m, a, q, p, **kw: routed.append((s, m, a, q)) or "paper_filled")
     return routed
 
 

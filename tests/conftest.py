@@ -17,4 +17,7 @@ def _fresh_shield():
     from qtw import ratr, shield
     shield.reset()
     ratr.clear_cache()
+    from qtw.paths import DATA_DIR
+    for f in [DATA_DIR / "slippage.json", DATA_DIR / "native_stops.json", *DATA_DIR.glob("trail_*.json")]:
+        f.unlink(missing_ok=True)
     yield

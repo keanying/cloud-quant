@@ -1072,3 +1072,31 @@ def shield_status(bot: str = "main", symbol: str = "", ratr: int = 0, side: str 
             info["spec_leverage"] = RA.spec_leverage(px, ms["d_stop"], mult["mult"], SH.is_major(symbol))
         out["ratr"] = info
     return ok(out)
+
+
+# 2026-12-11：风控实验室（OKX 1m 逐分钟回放，见 qtw/lab.py）
+@app.get("/api/lab")
+def lab_status(bot: str = "main"):
+    from . import lab
+    try:
+        S.bot_cfg(S.load(), bot)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    st = lab.status(bot)
+    st["busy"] = lab.running()
+    return ok(st)
+
+
+@app.post("/api/lab")
+def lab_start(bot: str = "main", days: int = 180):
+    from . import lab
+    try:
+        S.bot_cfg(S.load(), bot)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    opts = lab.day_options(bot)
+    if days not in opts:
+        raise HTTPException(400, f"days 只能是 {' / '.join(map(str, opts))}")
+    if not lab.start(bot, days):
+        raise HTTPException(409, "已有一个风控测试在运行，请等它结束")
+    return ok({"started": True})

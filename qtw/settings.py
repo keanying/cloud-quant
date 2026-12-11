@@ -154,6 +154,11 @@ DEFAULTS: dict[str, Any] = {
         # 2026-12-11：实盘开仓用限价 IOC 代替市价，价格帽 BTC/ETH 0.05%、其他 0.10%（成交不了就不开，绝不追价）。
         # 平仓 / 止损仍用市价，保证能出场。默认关闭
         "ioc_open": False,
+        # 2026-12-11：实盘平仓 / 止损用三波限价 IOC（0.12% → 0.25% → 0.50%，间隔 0.5 秒），剩余部分市价只减仓；
+        # native_stops = 开仓后在交易所挂两张标记价触发的只减仓止损（1.25 × 止损距离限价、1.8 × 市价），本机断线时兜底。
+        # 两项都没有在交易所真实环境验证过（只有离线测试），默认关闭
+        "ioc_close": False,
+        "native_stops": False,
     },
 }
 
@@ -297,7 +302,8 @@ def validate(s: dict) -> dict:
     if not 1 <= len(syms) <= 30:
         raise ValueError("标的数量需在 1–30 之间")
     s["symbols"] = list(dict.fromkeys(syms))
-    s["live"]["ioc_open"] = bool(s["live"].get("ioc_open", False))
+    for k_ in ("ioc_open", "ioc_close", "native_stops"):
+        s["live"][k_] = bool(s["live"].get(k_, False))
     if s["live"]["mode"] not in ("paper", "live"):
         raise ValueError("模式只能是 paper 或 live")
     s["worker"]["interval_sec"] = max(60, int(s["worker"]["interval_sec"]))

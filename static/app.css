@@ -251,7 +251,7 @@ button.tile:hover { border-color: #C9D6CD; }
   .rail { position: fixed; left: 8px; right: 8px; bottom: 8px; top: auto; flex-direction: row; border-radius: 20px; padding: 6px; box-shadow: 0 6px 24px rgba(0,0,0,.14); }
   .rail .logo { display: none; }
   #rail { flex-direction: row; overflow-x: auto; gap: 2px; width: 100%; justify-content: space-between; }
-  #rail a { flex: 1 0 42px; width: auto; height: 48px; }
+  #rail a { flex: 1 1 34px; min-width: 32px; width: auto; height: 48px; border-radius: 12px; }
   .top h1 { font-size: 1.4rem; }
   .top-r { justify-content: flex-start; }
   .w-side { flex: 1 1 100%; }

@@ -112,6 +112,94 @@ class OkxTrader:
         return _send(build(self.keys, "POST", "/api/v5/trade/order",
                            order_payload(symbol, market, action, qty, price, spec), self.demo))
 
+    def order_info(self, inst: str, ord_id: str) -> dict:
+        res = _send(build(self.keys, "GET", f"/api/v5/trade/order?instId={inst}&ordId={ord_id}", None, self.demo))
+        return (res.get("data") or [{}])[0]
+
+    def fill_price(self, res: dict, symbol: str, market: str) -> float | None:
+        oid = ((res or {}).get("data") or [{}])[0].get("ordId")
+        if not oid:
+            return None
+        inst = f"{symbol[:-4]}-USDT" + ("-SWAP" if market == "perp" else "")
+        px = self.order_info(inst, oid).get("avgPx")
+        return float(px) if px not in (None, "", "0") else None
+
+    def close_tiered(self, cfg: dict, symbol: str, action: str, qty: float, price: float, spec: dict, sleep=None) -> dict:
+        """紧急平仓：三波限价 IOC（0.12% → 0.25% → 0.50%，间隔 0.5 秒），剩余部分市价只减仓。"""
+        import time as _t
+        from .guard import require
+        require(cfg, "okx")
+        sleep = sleep or _t.sleep
+        inst, side = f"{symbol[:-4]}-USDT-SWAP", ("sell" if action == "close_long" else "buy")
+        left = _lots(qty, spec)
+        steps = []
+        for k, cap in enumerate(CLOSE_WAVES):
+            if left <= 0:
+                break
+            px = price * (1 - cap) if side == "sell" else price * (1 + cap)
+            oid, _ = _okx_close_wave(self, inst, side, left, _px_str(px, spec.get("tick_sz")))
+            info = self.order_info(inst, oid) if oid else {}
+            filled = float(info.get("accFillSz") or 0)
+            left = max(0.0, round(left - filled, 10))
+            steps.append({"cap": cap, "filled": filled, "avg": info.get("avgPx")})
+            if left > 0 and k < len(CLOSE_WAVES) - 1:
+                sleep(0.5)
+        if left > 0:
+            p = {"instId": inst, "tdMode": "isolated", "side": side, "ordType": "market", "sz": f"{left:g}", "reduceOnly": True}
+            _send(build(self.keys, "POST", "/api/v5/trade/order", p, self.demo))
+            steps.append({"cap": "market", "filled": left})
+        return {"waves": steps}
+
+    def place_native_stops(self, cfg: dict, symbol: str, side: str, qty: float, entry: float, d: float, spec: dict) -> list[str]:
+        from .guard import require
+        require(cfg, "okx")
+        ids = []
+        for p in native_stop_payloads(symbol, side, _lots(qty, spec), entry, d, spec):
+            res = _send(build(self.keys, "POST", "/api/v5/trade/order-algo", p, self.demo))
+            ids.append((res.get("data") or [{}])[0].get("algoId", ""))
+        return [x for x in ids if x]
+
+    def cancel_native_stops(self, cfg: dict, symbol: str, ids: list[str]) -> None:
+        from .guard import require
+        require(cfg, "okx")
+        if ids:
+            inst = f"{symbol[:-4]}-USDT-SWAP"
+            _send(build(self.keys, "POST", "/api/v5/trade/cancel-algos", [{"algoId": i, "instId": inst} for i in ids], self.demo))
+
     def balance(self) -> dict:
         """只读：查询余额（不下单）。"""
         return _send(build(self.keys, "GET", "/api/v5/account/balance", None, self.demo))
+
+
+# ------------------------------------------------------------------ 防滑点 / 兜底止损（默认关闭，需在设置里打开）
+CLOSE_WAVES = (0.0012, 0.0025, 0.005)  # 紧急平仓三波限价 IOC 价格帽，之后剩余部分市价
+
+
+def _lots(qty: float, spec: dict) -> float:
+    return math.floor(qty / spec["ct_val"] / spec["lot_sz"] + 1e-9) * spec["lot_sz"]
+
+
+def _px_str(px: float, tick: float | None) -> str:
+    if not tick:
+        return f"{px:.8g}"
+    dec = max(0, -int(math.floor(math.log10(tick)))) if tick < 1 else 0
+    return f"{round(px / tick) * tick:.{dec}f}"
+
+
+def native_stop_payloads(symbol: str, side: str, lots: float, entry: float, d: float, spec: dict) -> list[dict]:
+    """交易所端两张标记价触发的只减仓条件单：1.25 × d 处限价（偏 0.25%），1.8 × d 处市价。side = 持仓方向。"""
+    inst, tick = f"{symbol[:-4]}-USDT-SWAP", spec.get("tick_sz")
+    close_side = "sell" if side == "long" else "buy"
+    sgn = -1 if side == "long" else 1
+    t1, t2 = entry + sgn * 1.25 * d, entry + sgn * 1.8 * d
+    lim = t1 * (1 + sgn * 0.0025)
+    base = {"instId": inst, "tdMode": "isolated", "side": close_side, "ordType": "conditional", "sz": f"{lots:g}",
+            "reduceOnly": True, "slTriggerPxType": "mark"}
+    return [{**base, "slTriggerPx": _px_str(t1, tick), "slOrdPx": _px_str(lim, tick)},
+            {**base, "slTriggerPx": _px_str(t2, tick), "slOrdPx": "-1"}]
+
+
+def _okx_close_wave(self, inst: str, side: str, lots: float, px: str) -> tuple[str, dict]:
+    p = {"instId": inst, "tdMode": "isolated", "side": side, "ordType": "ioc", "px": px, "sz": f"{lots:g}", "reduceOnly": True}
+    res = _send(build(self.keys, "POST", "/api/v5/trade/order", p, self.demo))
+    return (res.get("data") or [{}])[0].get("ordId", ""), res

@@ -46,7 +46,7 @@ def _st(k):
 
 def reset() -> None:
     with _lock:
-        _ticks.clear(), _book.clear(), _state.clear(), _peaks.clear()
+        _ticks.clear(), _book.clear(), _state.clear(), _peaks.clear(), _depth.clear(), _CTVAL.clear()
 
 
 # ------------------------------------------------------------------ 推送入口
@@ -416,3 +416,152 @@ def feed(venue: str, sym: str, now: float | None = None) -> dict:
     return {"spread": b.get("spread"), "spread_median_1h": _median(sp), "spread_samples": len(sp),
             "latency": _median(lat), "basis": abs(last - mark) / mark if last and mark else None,
             "move_10s": mv, "mark_age": now - b["t_mark"] if b.get("t_mark") else None}
+
+
+# ------------------------------------------------------------------ 盘口深度（OKX 永续 books5）
+# 价格档位 [(价格, 张数)]；张数换算成币要乘合约面值 ct_val（只在引擎线程里查询，推送线程不访问网络）
+_depth: dict = {}  # (venue, sym) -> {"bids", "asks", "t", "hist": deque[(t, top5 张数较小一侧)], "bad_until", "why"}
+DEPTH_HOLD = 15.0
+_CTVAL: dict = {}
+
+
+def on_book(venue: str, sym: str, bids, asks, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    k = (venue.lower(), sym)
+    try:
+        b = [(float(x[0]), float(x[1])) for x in bids[:5]]
+        a = [(float(x[0]), float(x[1])) for x in asks[:5]]
+    except (TypeError, ValueError, IndexError):
+        return
+    if not b or not a:
+        return
+    with _lock:
+        d = _depth.setdefault(k, {"hist": deque(), "bad_until": 0.0, "why": ""})
+        d["bids"], d["asks"], d["t"] = b, a, now
+        top = min(sum(q for _, q in b), sum(q for _, q in a))
+        h = d["hist"]
+        if not h or now - h[-1][0] >= 5:
+            h.append((now, top))
+            while h and now - h[0][0] > 3600:
+                h.popleft()
+        if len(h) >= 60:
+            mean = sum(x for _, x in h) / len(h)
+            if mean > 0 and top < 0.3 * mean:
+                d["bad_until"], d["why"] = now + DEPTH_HOLD, f"前 5 档挂单只有 1 小时均值的 {top / mean:.0%}"
+                s = _st(k)
+                s["l1_until"], s["l1_why"] = d["bad_until"], d["why"]
+
+
+def ct_val(venue: str, sym: str) -> float:
+    k = (venue.lower(), sym)
+    if k not in _CTVAL:
+        try:
+            from .market import get_client
+            _CTVAL[k] = float(get_client(venue).perp_spec(sym)["ct_val"])
+        except Exception:  # noqa: BLE001
+            return float("nan")
+    return _CTVAL[k]
+
+
+def book(venue: str, sym: str, max_age: float = 5.0, now: float | None = None) -> dict | None:
+    """最近的前 5 档盘口（价格, 币数量）。超过 max_age 秒没更新返回 None。"""
+    now = time.time() if now is None else now
+    with _lock:
+        d = _depth.get((venue.lower(), sym))
+        if not d or now - d.get("t", 0) > max_age:
+            return None
+        bids, asks = list(d["bids"]), list(d["asks"])
+    cv = ct_val(venue, sym)
+    if not (cv > 0):
+        return None
+    return {"bids": [(p, q * cv) for p, q in bids], "asks": [(p, q * cv) for p, q in asks]}
+
+
+def est_slip(bk_: dict | None, side: str, notional: float) -> float | None:
+    """按前 5 档模拟吃单：成交均价相对最优价的不利偏离（小数）。side = buy / sell。挂单不够吃完返回 inf。"""
+    if not bk_ or notional <= 0:
+        return None
+    lv = bk_["asks"] if side == "buy" else bk_["bids"]
+    if not lv:
+        return None
+    best, left, cost, qty = lv[0][0], notional, 0.0, 0.0
+    for p, q in lv:
+        take = min(left, p * q)
+        cost += take
+        qty += take / p
+        left -= take
+        if left <= 1e-9:
+            break
+    if left > 1e-9:
+        return float("inf")
+    vwap = cost / qty
+    return abs(vwap - best) / best
+
+
+def max_notional_within(bk_: dict | None, side: str, cap: float) -> float | None:
+    """滑点不超过 cap 时最多能吃多少名义（只看前 5 档）。"""
+    if not bk_:
+        return None
+    lv = bk_["asks"] if side == "buy" else bk_["bids"]
+    if not lv:
+        return None
+    lo, hi = 0.0, sum(p * q for p, q in lv)
+    if (est_slip(bk_, side, hi) or 0) <= cap:
+        return hi
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if (est_slip(bk_, side, mid) or 0) <= cap:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def depth_cap(bk_: dict | None, side: str) -> float | None:
+    """开仓名义上限 = 平仓那一侧前 5 档挂单总额的 15%（做多看买盘，做空看卖盘）。"""
+    if not bk_:
+        return None
+    lv = bk_["bids"] if side == "long" else bk_["asks"]
+    return 0.15 * sum(p * q for p, q in lv)
+
+
+def open_slip_cap(sym: str) -> float:
+    return 0.0005 if is_major(sym) else 0.001
+
+
+# ------------------------------------------------------------------ 滑点记录与自适应降仓
+_SLIP_LOCK = threading.Lock()
+
+
+def _slip_path():
+    return DATA_DIR / "slippage.json"
+
+
+def record_slip(venue: str, sym: str, slip: float, kind: str) -> None:
+    """记录一笔成交的不利滑点（实盘 = 成交均价 vs 参考价；纸面 = 按盘口模拟的预估）。每个币保留最近 10 笔。"""
+    if slip is None or not math.isfinite(slip):
+        return
+    with _SLIP_LOCK:
+        try:
+            d = json.loads(_slip_path().read_text("utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        k = f"{venue.lower()}:{sym}"
+        d[k] = (d.get(k, []) + [{"slip": float(slip), "kind": kind, "t": time.time()}])[-10:]
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            _slip_path().write_text(json.dumps(d), "utf-8")
+        except OSError:
+            pass
+
+
+def slip_stats(venue: str, sym: str) -> dict:
+    try:
+        d = json.loads(_slip_path().read_text("utf-8")).get(f"{venue.lower()}:{sym}", [])
+    except (OSError, ValueError):
+        d = []
+    if not d:
+        return {"n": 0, "avg": None, "mult": 1.0}
+    avg = sum(x["slip"] for x in d) / len(d)
+    lim = 0.0006 if is_major(sym) else 0.0015
+    return {"n": len(d), "avg": avg, "limit": lim, "mult": 0.7 if len(d) >= 5 and avg > lim else 1.0}

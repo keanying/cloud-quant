@@ -191,6 +191,58 @@ def take_profit_hit(p, px: float, st: dict) -> bool:
     return p.direction * (px - (p.entry_price + p.direction * k * R)) >= 0
 
 
+def _native_path():
+    from .paths import DATA_DIR
+    return DATA_DIR / "native_stops.json"
+
+
+def _native_store(venue: str, sym: str, ids: list) -> None:
+    import json
+    try:
+        d = json.loads(_native_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    d[f"{venue}:{sym}"] = list(ids)
+    _native_path().write_text(json.dumps(d), "utf-8")
+
+
+def _native_cancel(cfg, tr, sym: str) -> None:
+    """平仓前撤掉该币在交易所端挂着的兜底止损单（撤不掉只记录：reduceOnly 单在仓位平掉后不会反向开仓）。"""
+    import json
+    try:
+        d = json.loads(_native_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        return
+    ids = d.pop(f"{cfg['venue']}:{sym}", None)
+    if not ids or not hasattr(tr, "cancel_native_stops"):
+        return
+    try:
+        tr.cancel_native_stops(cfg, sym, ids)
+        _native_path().write_text(json.dumps(d), "utf-8")
+    except Exception as e:  # noqa: BLE001
+        log.warning("撤销兜底止损失败 %s：%s", sym, e)
+
+
+def _book_limits(venue: str, sym: str, side: str, z, flip: bool):
+    """盘口防滑点（OKX 永续前 5 档）：开仓名义 ≤ 平仓侧前 5 档 15%、≤ 滑点帽内能吃到的量；
+    反手的开仓腿预估滑点 ≥ 0.06% 时这次不开（旧仓已平，留在空仓，下次检查再试）。没有盘口推送时不限制。"""
+    import dataclasses
+    bk_ = shield.book(venue, sym)
+    if bk_ is None:
+        return z, ""
+    o_side = "buy" if side == "long" else "sell"
+    if flip:
+        es = shield.est_slip(bk_, o_side, z.notional)
+        if es is not None and es >= 0.0006:
+            return z, f"反手开仓腿预估滑点 {es:.3%}"
+    caps = [c for c in (shield.depth_cap(bk_, side), shield.max_notional_within(bk_, o_side, shield.open_slip_cap(sym))) if c is not None]
+    lim = min(caps) if caps else None
+    if lim is not None and z.notional > lim:
+        n = max(0.0, lim)
+        z = dataclasses.replace(z, notional=n, qty=n / (z.notional / z.qty) if z.qty else 0.0, capped_by="depth")
+    return z, ""
+
+
 def stop_reason(cfg, bk, p, px: float) -> str | None:
     """持仓离场检查（run_cycle 与实时止损共用）。先用现有止损线判断（不等网络），
     没触发再按移动止损更新止损线（只朝有利方向）后再判断一次。"""
@@ -649,7 +701,7 @@ def block_active(bk, sym: str, row: dict) -> bool:
     return True
 
 
-def _route(cfg, sym, market, action, qty, price):
+def _route(cfg, sym, market, action, qty, price, stop: float | None = None, partial: bool = False):
     """纸面执行之外，若实盘闸门全部通过才会发单；否则只记录被拦截原因。"""
     # 附加机器人只做纸面：同一交易所账户里两套策略的仓位会互相抵消，实盘只允许主策略
     mode = "live" if S.live_armed(cfg) and bot_of(cfg) == "main" else "paper"
@@ -667,9 +719,33 @@ def _route(cfg, sym, market, action, qty, price):
         spec = get_client(cfg["venue"]).perp_spec(sym) if market == "perp" else None
         if spec is not None and (cfg.get("live") or {}).get("ioc_open") and action.startswith("open_"):
             spec = {**spec, "ioc_cap": 0.0005 if shield.is_major(sym) else 0.001}
-        res = tr.place_order(cfg, sym, market, action, qty, price, spec)
+        lv = cfg.get("live") or {}
+        closing = action.startswith("close_")
+        if market == "perp" and closing and not partial:
+            _native_cancel(cfg, tr, sym)
+        if market == "perp" and closing and lv.get("ioc_close") and spec and hasattr(tr, "close_tiered"):
+            res = tr.close_tiered(cfg, sym, action, qty, price, spec)  # 三波限价 IOC，剩余市价
+        else:
+            res = tr.place_order(cfg, sym, market, action, qty, price, spec)
+        if market == "perp" and not closing and not partial and stop and lv.get("native_stops") and spec and hasattr(tr, "place_native_stops"):
+            try:
+                ids = tr.place_native_stops(cfg, sym, "long" if action == "open_long" else "short", qty, price, abs(price - stop), spec)
+                _native_store(cfg["venue"], sym, ids)
+            except Exception as e:  # noqa: BLE001 — 兜底止损失败只记录，本地止损仍然有效
+                _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action="native_stop", qty=qty,
+                           ref_price=price, status="error", detail=f"交易所端兜底止损下单失败：{e}"[:300])
+        detail = str(res)[:300]
+        try:
+            avg = tr.fill_price(res, sym, market) if hasattr(tr, "fill_price") else None
+            if avg and price:
+                buy = action in ("open_long", "close_short")
+                slip = ((avg - price) if buy else (price - avg)) / price
+                shield.record_slip(cfg["venue"], sym, slip, "live")
+                detail = f"成交均价 {avg:g}，滑点 {slip:+.3%}；" + detail
+        except Exception as e:  # noqa: BLE001 — 查成交失败不影响下单结果
+            log.warning("查询成交均价失败 %s：%s", sym, e)
         _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
-                   ref_price=price, status="sent", detail=str(res)[:300])
+                   ref_price=price, status="sent", detail=detail[:300])
         return "sent"
     except Exception as e:  # noqa: BLE001
         _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
@@ -776,9 +852,15 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
                 if m <= 0:
                     continue
                 risk_k, w_k = m, min(1.0, m)
+            slip_k = shield.slip_stats(venue, s)["mult"] if shield.enabled(cfg, "breakers") else 1.0  # 最近滑点偏大 → 单币上限 × 0.7
             z = size(side=r["side"], equity=eq, price=px, atr=atr_eff,
                      max_risk=min(0.05, rk["max_risk_per_trade"] * nvm * risk_k),
-                     max_weight=rk["max_weight_per_name"] * nvm * w_k, atr_mult=st["atr_stop_mult"])
+                     max_weight=rk["max_weight_per_name"] * nvm * w_k * slip_k, atr_mult=st["atr_stop_mult"])
+            if z.notional > 0 and r["market"] == "perp" and shield.enabled(cfg, "breakers"):
+                z, why = _book_limits(venue, s, r["side"], z, s in flipped)
+                if why:
+                    guard_hits[s] = [{"level": "L1", "name": why, "why": why, "left": 0}]
+                    continue
             if z.notional > 0:
                 want[s] = (r, px, kind, z, q)
         room = eq * rk["max_gross_exposure"] - bk.gross()
@@ -790,7 +872,11 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
             bk.open(symbol=s, market=r["market"], side=r["side"], qty=qty, price=px, price_kind=kind,
                     stop=z.stop_price, signal_bar=r["as_of"], reason=f"{r['advice']}信号（{st['rule_id']}）", venue=venue,
                     data_source=q.data_source, price_time=iso(q.ts))
-            _route(cfg, s, r["market"], "open_long" if r["side"] == "long" else "open_short", qty, px)
+            _route(cfg, s, r["market"], "open_long" if r["side"] == "long" else "open_short", qty, px, stop=z.stop_price)
+            if r["market"] == "perp" and not S.live_armed(cfg):
+                es = shield.est_slip(shield.book(venue, s), "buy" if r["side"] == "long" else "sell", alloc[s])
+                if es is not None:
+                    shield.record_slip(venue, s, es, "paper_est")
             events.append(f"{s} 开{('多' if r['side'] == 'long' else '空')}·{MARKET_CN.get(r['market'], r['market'])} {qty:.6g} @ {px:g}，止损 {z.stop_price:.6g}")
         opened = {s for s in want if s in bk.positions and alloc.get(s, 0) >= 1.0}
         shield.set_open(bot_of(cfg), bk.positions)
@@ -906,10 +992,10 @@ def _rebalance(cfg, bk, rows: dict, opened: set, errors: dict) -> list[str]:
         res = bk.resize(s, new_qty, px, kind, f"调仓（目标 {it['target_usdt']:.2f} USDT，偏离>{float(st['rebalance_band']):.0%}）",
                         cfg["venue"], data_source=q.data_source, price_time=iso(q.ts))
         if res["action"] == "reduce":
-            _route(cfg, s, mkt, "close_long" if side == "long" else "close_short", res["qty"], px)
+            _route(cfg, s, mkt, "close_long" if side == "long" else "close_short", res["qty"], px, partial=True)
             events.append(f"{s} 减仓{('多' if side == 'long' else '空')} {res['qty']:.6g} @ {px:g}（调仓，已实现 {res['pnl']:+.2f}）")
         elif res["action"] == "add":
-            _route(cfg, s, mkt, "open_long" if side == "long" else "open_short", res["qty"], px)
+            _route(cfg, s, mkt, "open_long" if side == "long" else "open_short", res["qty"], px, partial=True)
             events.append(f"{s} 加仓{('多' if side == 'long' else '空')} {res['qty']:.6g} @ {px:g}（调仓，止损不变 {p.stop_price:.6g}）")
     RB.set_last_bar(bk.conn, bar)
     return events

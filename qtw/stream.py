@@ -767,6 +767,14 @@ def _flow_trade(venue, sym, side, sz, ts) -> None:
         pass
 
 
+def _shield_book(venue, sym, d) -> None:
+    try:
+        from . import shield
+        shield.on_book(venue, sym, d.get("bids") or [], d.get("asks") or [])
+    except (TypeError, ValueError):
+        pass
+
+
 def _shield_ticker(venue, sym, d) -> None:
     try:
         from . import shield
@@ -787,6 +795,8 @@ def _okx_tasks(symbols, interval):
         args = [{"channel": "tickers", "instId": x} for x in spot] + [{"channel": "mark-price", "instId": x} for x in swap]
         # 永续 tickers：最新价 + 买一卖一，给极端行情熔断（盘口价差、基差、推送延迟）用，不用来计价
         args += [{"channel": "tickers", "instId": x} for x in swap]
+        # 永续前 5 档盘口（100 ms）：给熔断（深度枯竭）、开仓前滑点预估、深度上限用
+        args += [{"channel": "books5", "instId": x} for x in swap]
         # 永续逐笔成交：给多周期主动买卖量策略汇总 1m 主动买 / 卖量（官方没有 1m 统计接口）
         args += [{"channel": "trades", "instId": x} for x in swap]
         return [json.dumps({"op": "subscribe", "args": args})]
@@ -805,6 +815,8 @@ def _okx_tasks(symbols, interval):
                 continue
             if arg.get("channel") == "tickers" and mkt == "spot":
                 _put(Quote(sym, "spot", float(d["last"]), "last", _ms(d["ts"]), "OKX", _host(url), "okx_public_ws", iso(utcnow())))
+            elif arg.get("channel") == "books5" and mkt == "perp":
+                _shield_book("okx", sym, d)
             elif arg.get("channel") == "tickers" and mkt == "perp":
                 _shield_ticker("okx", sym, d)
             elif arg.get("channel") == "mark-price" and mkt == "perp":
@@ -820,7 +832,7 @@ def _okx_tasks(symbols, interval):
             return
         apply_okx_candle_message(m, url, interval, rev)
 
-    _conn_state("okx_public", channels=["tickers(spot+swap)", "mark-price(swap)"])
+    _conn_state("okx_public", channels=["tickers(spot+swap)", "mark-price(swap)", "books5(swap)"])
     _conn_state("okx_business", channels=[f"candle{bar}(spot+swap)", f"mark-price-candle{bar}(swap)"])
     return [_run_ws("okx_public", okx_ws_urls("public"), sub_pub, h_pub, lambda: "ping"),
             _run_ws("okx_business", okx_ws_urls("business"), sub_bus, h_bus, lambda: "ping")]

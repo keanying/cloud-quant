@@ -98,7 +98,7 @@ def test_cycle_opens_long_and_short_on_perp(bk, monkeypatch):
     monkeypatch.setattr(engine, "compute_signals", lambda cfg, with_quotes=True: {"rows": [st["row"]], "errors": {}})
     monkeypatch.setattr(engine, "_quote", lambda v, s, m: (st["px"], "mark", _q(s, m, st["px"])))
     monkeypatch.setattr(engine, "_funding_history", lambda v, s: [])
-    monkeypatch.setattr(engine, "_route", lambda cfg, s, m, a, q, p: routed.append((m, a)) or "paper_filled")
+    monkeypatch.setattr(engine, "_route", lambda cfg, s, m, a, q, p, **kw: routed.append((m, a)) or "paper_filled")
     c = _cfg()
     out = engine.run_cycle(c)
     p = bk.positions["XUSDT"]
