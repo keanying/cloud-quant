@@ -767,6 +767,16 @@ def _flow_trade(venue, sym, side, sz, ts) -> None:
         pass
 
 
+def _shield_ticker(venue, sym, d) -> None:
+    try:
+        from . import shield
+        f = lambda k: float(d[k]) if d.get(k) not in (None, "") else None  # noqa: E731
+        if f("last"):
+            shield.on_ticker(venue, sym, f("last"), f("bidPx"), f("askPx"), int(float(d.get("ts") or 0)) or None)
+    except (TypeError, ValueError):
+        pass
+
+
 def _okx_tasks(symbols, interval):
     spot = [f"{s[:-4]}-USDT" for s in symbols]
     swap = [f"{s[:-4]}-USDT-SWAP" for s in symbols]
@@ -775,6 +785,8 @@ def _okx_tasks(symbols, interval):
 
     def sub_pub():
         args = [{"channel": "tickers", "instId": x} for x in spot] + [{"channel": "mark-price", "instId": x} for x in swap]
+        # 永续 tickers：最新价 + 买一卖一，给极端行情熔断（盘口价差、基差、推送延迟）用，不用来计价
+        args += [{"channel": "tickers", "instId": x} for x in swap]
         # 永续逐笔成交：给多周期主动买卖量策略汇总 1m 主动买 / 卖量（官方没有 1m 统计接口）
         args += [{"channel": "trades", "instId": x} for x in swap]
         return [json.dumps({"op": "subscribe", "args": args})]
@@ -793,6 +805,8 @@ def _okx_tasks(symbols, interval):
                 continue
             if arg.get("channel") == "tickers" and mkt == "spot":
                 _put(Quote(sym, "spot", float(d["last"]), "last", _ms(d["ts"]), "OKX", _host(url), "okx_public_ws", iso(utcnow())))
+            elif arg.get("channel") == "tickers" and mkt == "perp":
+                _shield_ticker("okx", sym, d)
             elif arg.get("channel") == "mark-price" and mkt == "perp":
                 _put(Quote(sym, "perp", float(d["markPx"]), "mark", _ms(d["ts"]), "OKX", _host(url), "okx_public_ws", iso(utcnow())))
             elif arg.get("channel") == "trades" and mkt == "perp":
@@ -806,7 +820,7 @@ def _okx_tasks(symbols, interval):
             return
         apply_okx_candle_message(m, url, interval, rev)
 
-    _conn_state("okx_public", channels=["tickers(spot)", "mark-price(swap)"])
+    _conn_state("okx_public", channels=["tickers(spot+swap)", "mark-price(swap)"])
     _conn_state("okx_business", channels=[f"candle{bar}(spot+swap)", f"mark-price-candle{bar}(swap)"])
     return [_run_ws("okx_public", okx_ws_urls("public"), sub_pub, h_pub, lambda: "ping"),
             _run_ws("okx_business", okx_ws_urls("business"), sub_bus, h_bus, lambda: "ping")]

@@ -27,6 +27,25 @@
     }).join("")}</div>`;
   }
 
+  const left = (sec) => (sec >= 3600 ? `${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分` : sec >= 60 ? `${Math.floor(sec / 60)} 分` : `${sec} 秒`);
+  const STAGE = ["", "保本", "跟随", "锁利"];
+  /** 风控状态条：熔断是否生效、当天回撤。只拦开新仓，止损照常。 */
+  function shieldBar(b) {
+    const d = (S.shield || {})[b.id]; if (!d) return "";
+    const sw = d.switches || {}, acct = d.account || [];
+    const syms = Object.entries(d.symbols || {}).filter(([, v]) => v.length);
+    const dd = d.drawdown || {};
+    const opts = [sw.dyn_size ? "动态仓位" : "", sw.trailing ? "移动止损" : "", sw.stop_mode === "micro" ? "实时 ATR 止损" : ""].filter(Boolean);
+    const t = tip("极端行情风控", [["熔断", sw.breakers ? "打开" : "关闭"], ["今天回撤", fin(dd.now) ? `${(dd.now * 100).toFixed(2)}%（最多 ${(dd.worst * 100).toFixed(2)}%）` : "—"],
+      ["其他", opts.length ? opts.join(" · ") : "都没打开"], ...acct.map((x) => [`${x.level} ${x.name}`, `${esc(x.why)}，还剩 ${left(x.left)}`]),
+      ...syms.flatMap(([k, v]) => v.map((x) => [`${Q.base(k)} · ${x.level} ${x.name}`, `${esc(x.why)}，还剩 ${left(x.left)}`])),
+      { note: "熔断只停止开新仓和加仓，已有仓位的止损、平仓照常执行。开关在「策略设置 → 极端行情风控」。" }]);
+    const tags = !sw.breakers ? '<span class="tag gray">熔断已关闭</span>'
+      : acct.length || syms.length ? acct.map((x) => `<span class="tag warn">${esc(x.name)} · 还剩 ${left(x.left)}</span>`).join("") + (syms.length ? `<span class="tag warn">${syms.length} 个币暂停开仓</span>` : "")
+      : '<span class="tag up">风控正常</span>';
+    return `<div class="shield-bar" style="margin:-4px 0 10px">${tags}<span class="muted2" style="font-size:.84rem">今天回撤 ${fin(dd.now) ? (dd.now * 100).toFixed(2) + "%" : "—"}${opts.length ? " · " + opts.join(" · ") : ""}</span>${t}</div>`;
+  }
+
   /** 每个币一行：策略现在怎么看 + 手里的仓位，可以单独平仓。 */
   function plan(b) {
     const sg = S.sig[b.id], ps = b.positions || [];
@@ -35,10 +54,11 @@
       tip("怎么看这张表", [["策略方向", "策略现在认为该做多、做空还是观望"], ["持仓方向", "手里实际拿着的仓位"], ["止损价", "价格碰到它就自动平仓"], ["下一步", "准备开仓 / 准备平仓 / 继续持有等"],
         { note: "点一行看这个币的 K 线；「平仓」只平这一个币，之后要等信号变化才会再开同方向的仓。" }]));
     if (!b.enabled && b.id !== "main") return head + `<div class="empty">这个机器人还没打开，打开后才会判断</div>`;
+    const shd = (S.shield || {})[b.id] || {}, lv = shd.symbols || {}, tr = shd.trail || {};
     if (!sg && !ps.length) return head + `<div class="empty">正在计算…</div>`;
     const rows = (sg && sg.rows) || [];
     const syms = [...new Set([...ps.map((p) => p.symbol), ...rows.map((r) => r.symbol)])];
-    return head + (sg && sg.error ? `<div class="warnbox">策略判断获取失败：${esc(sg.error)}</div>` : "") + `<div class="scroll"><table class="tbl"><thead><tr>
+    return head + shieldBar(b) + (sg && sg.error ? `<div class="warnbox">策略判断获取失败：${esc(sg.error)}</div>` : "") + `<div class="scroll"><table class="tbl"><thead><tr>
       <th>币种</th><th>策略方向</th><th>持仓方向</th><th class="r">数量</th><th class="r">开仓价</th><th class="r">现价</th><th class="r">盈亏 USDT</th><th class="r">止损价</th><th>下一步</th><th></th></tr></thead><tbody>
       ${syms.map((sym) => {
         const r = rows.find((x) => x.symbol === sym) || {}, p = ps.find((x) => x.symbol === sym);
@@ -47,13 +67,15 @@
         const why = tip(`${Q.base(sym)} 详情`, [p ? ["开仓时间", Q.shT(p.entry_time, "short")] : null, p ? ["仓位金额", `${f2(p.notional)} USDT`] : null,
           !p && fin(r.target_notional_usdt) && r.state !== "flat" ? ["计划金额", `${f2(r.target_notional_usdt)} USDT`] : null,
           { h: "开仓条件" }, { p: esc(r.entry_timing || "—") }, { h: "平仓条件" }, { p: esc(r.exit_timing || "—") }, r.warning ? { warn: esc(r.warning) } : null, r.error ? { warn: esc(r.error) } : null]);
-        return `<tr class="click" data-goto="${esc(sym)}"><td>${symCell(sym)}${p && p.halted ? ' <span class="tag warn">已暂停</span>' : ""}</td>
+        const brk = (lv[sym] || []).map((x) => `<span class="tag warn" title="${esc(x.why)}">${esc(x.name)}</span>`).join(" ");
+        const stg = p && tr[sym] && tr[sym].entry_time === p.entry_time ? STAGE[tr[sym].stage] || "" : "";
+        return `<tr class="click" data-goto="${esc(sym)}"><td>${symCell(sym)}${p && p.halted ? ' <span class="tag warn">已暂停</span>' : ""}${brk ? " " + brk : ""}</td>
           <td>${r.side ? sideTag(r.side) : r.error ? '<span class="tag down">出错</span>' : "—"}</td>
           <td>${p ? sideTag(p.side) : '<span class="muted2">不持仓</span>'}</td>
           <td class="r num">${p ? fp(p.qty) : "—"}</td><td class="r num">${p ? fp(p.entry_price) : "—"}</td>
           <td class="r num" data-px="${esc(sym)}:${esc(p ? p.market : "perp")}">${fp(px)}</td>
           <td class="r num ${p ? ud(p.upnl) : ""}">${p ? `${sgn(p.upnl)}<br><small>${fin(p.upnl_pct) ? spct(p.upnl_pct) : ""}</small>` : "—"}</td>
-          <td class="r num">${fin(stop) && stop > 0 ? fp(stop) : "—"}</td>
+          <td class="r num">${fin(stop) && stop > 0 ? fp(stop) : "—"}${stg ? `<br><small class="up">移动止损·${stg}</small>` : ""}</td>
           <td>${r.state ? stateTag(r.state) : "—"}</td>
           <td class="nw"><div class="btns" style="gap:6px;flex-wrap:nowrap;justify-content:flex-end;align-items:center">${why}${p ? `<button class="btn danger-line sm" data-close="${esc(sym)}">平仓</button>` : ""}</div></td></tr>`;
       }).join("")}</tbody></table></div>`;
@@ -91,6 +113,11 @@
     $$("[data-goto]", el).forEach((x) => (x.onclick = (e) => { if (e.target.closest("[data-tip],[data-close]")) return; S.marketSym = x.dataset.goto; location.hash = "#/market"; }));
   }
 
+  async function loadShield(el) {
+    const b = Q.bot(); if (!b) return;
+    try { (S.shield = S.shield || {})[b.id] = await Q.api(`/api/shield?${Q.botQ(b.id)}`); paint(el); } catch (e) { /* 风控状态拿不到时不影响页面 */ }
+  }
+
   async function loadSig(el, force) {
     const b = Q.bot(); if (!b || (!b.enabled && b.id !== "main")) return;
     await Q.signals(b.id, force);
@@ -102,9 +129,9 @@
     async render(el) {
       el.innerHTML = `<section class="card hero" id="aCtl"></section><section class="card" id="aBots"></section><section class="card" id="aPlan"></section>`;
       if (!S.at) await Q.refreshCore();
-      paint(el); loadSig(el, false);
+      paint(el); loadSig(el, false); loadShield(el);
     },
-    refresh(el) { paint(el); loadSig(el, false); },
+    refresh(el) { paint(el); loadSig(el, false); loadShield(el); },
     tick(el) { Q.paintPx(el); },
   };
 })();

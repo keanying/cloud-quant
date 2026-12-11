@@ -78,7 +78,21 @@ def order_payload(symbol: str, market: str, action: str, qty: float, price: floa
          "side": "sell" if action in ("open_short", "close_long") else "buy", "sz": f"{lots:g}"}
     if action in ("close_short", "close_long"):
         p["reduceOnly"] = True
+    px = ioc_price(p["side"], price, spec)
+    if px and action in ("open_long", "open_short"):
+        p["ordType"], p["px"] = "ioc", px  # 限价 IOC：价格帽以内能成交多少算多少，剩下的撤掉
     return p
+
+
+def ioc_price(side: str, price: float, spec: dict | None) -> str | None:
+    """开仓滑点帽：买 = 参考价 × (1 + cap) 向下取整到最小价位，卖 = × (1 − cap) 向上取整（取整只会更保守）。"""
+    cap, tick = (spec or {}).get("ioc_cap"), (spec or {}).get("tick_sz")
+    if not cap or not tick or not price or price <= 0:
+        return None
+    raw = price * (1 + cap) if side == "buy" else price * (1 - cap)
+    n = math.floor(raw / tick + 1e-9) if side == "buy" else math.ceil(raw / tick - 1e-9)
+    dec = max(0, -int(math.floor(math.log10(tick)))) if tick < 1 else 0
+    return f"{n * tick:.{dec}f}"
 
 
 class OkxTrader:

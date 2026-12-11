@@ -108,7 +108,8 @@ class OkxPublic:
         d = self._data("/api/v5/public/instruments", {"instType": "SWAP", "instId": swap_id(symbol)})
         if not d:
             raise MarketDataError(f"OKX 无 {symbol} 永续合约")
-        return {"ct_val": float(d[0]["ctVal"]), "lot_sz": float(d[0]["lotSz"]), "min_sz": float(d[0]["minSz"])}
+        return {"ct_val": float(d[0]["ctVal"]), "lot_sz": float(d[0]["lotSz"]), "min_sz": float(d[0]["minSz"]),
+                "tick_sz": float(d[0].get("tickSz") or 0) or None}
 
 
 assert set(BAR) <= set(INTERVAL_MS)

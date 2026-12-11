@@ -15,6 +15,7 @@ from .market import cache as mcache
 from .market.base import INTERVAL_MS
 from . import db
 from . import signal_log
+from . import ratr, shield
 from .paper import ORDER_COLS, PaperBook
 from .paths import OUTPUT_DIR
 from .backtest import short_breaker
@@ -96,11 +97,13 @@ def mark_from_stream(q) -> None:
     价格越过某个持仓的止损 / 止盈线时唤醒止损线程，立即离场（不等 15 秒轮询）。"""
     if q.venue.lower() != _MARK.get("venue"):
         return
+    shield.on_quote(q)
     hit = False
     for bid, bk in all_books():
         p = bk.positions.get(q.symbol)
         if p and p.market == q.market:
             bk.mark(q.symbol, q.price, iso(q.ts), q.data_source)
+            shield.note_peak(bid, q.symbol, p.side, float(q.price))
             _MARK["dirty"] = True
             if _crossed(p, float(q.price), _MARK.get("tp", {}).get(bid, 0.0)):
                 hit = True
@@ -188,6 +191,38 @@ def take_profit_hit(p, px: float, st: dict) -> bool:
     return p.direction * (px - (p.entry_price + p.direction * k * R)) >= 0
 
 
+def stop_reason(cfg, bk, p, px: float) -> str | None:
+    """持仓离场检查（run_cycle 与实时止损共用）。先用现有止损线判断（不等网络），
+    没触发再按移动止损更新止损线（只朝有利方向）后再判断一次。"""
+    st = cfg.get("strategy") or {}
+    trailing = shield.enabled(cfg, "trailing")
+
+    def crossed():
+        return (p.side == "long" and px <= p.stop_price) or (p.side == "short" and px >= p.stop_price)
+
+    def label():
+        rec = shield.trail_info(bot_of(cfg)).get(p.symbol) or {}
+        moved = trailing and rec.get("entry_time") == p.entry_time and int(rec.get("stage", 0)) > 0
+        return "移动止损" if moved else "ATR止损"
+
+    if crossed():
+        return label()
+    if trailing:
+        try:
+            tu = shield.trail_update(cfg, bot_of(cfg), p, px, 2 * bk.fee_for(p.market))
+            if tu["changed"]:
+                p.stop_price = tu["stop"]
+            if tu["time_stop"]:
+                return "时间止损"
+            if crossed():
+                return label()
+        except Exception as e:  # noqa: BLE001 — 移动止损失败时保留原止损
+            log.warning("移动止损更新失败 %s：%s", p.symbol, e)
+    if take_profit_hit(p, px, st):
+        return "止盈"
+    return None
+
+
 def poll_stops(cfg: dict | None = None) -> list[str]:
     """Worker 周期之间用最新公共价检查 ATR 止损，避免最多等 interval_sec 才离场。
 
@@ -210,19 +245,18 @@ def poll_stops(cfg: dict | None = None) -> list[str]:
                 continue
             bk.mark(s, px, iso(q.ts), q.data_source)
             touched = True
-            hit = (p.side == "long" and px <= p.stop_price) or (p.side == "short" and px >= p.stop_price)
-            tp = not hit and take_profit_hit(p, px, cfg.get("strategy") or {})
-            if not (hit or tp):
+            why = stop_reason(cfg, bk, p, px)
+            if not why:
                 continue
             side = p.side
             qty = p.qty
             mkt = p.market
-            why = "ATR止损" if hit else "止盈"
-            if hit or not (cfg.get("strategy") or {}).get("tp_reentry", False):
+            if why != "止盈" or not (cfg.get("strategy") or {}).get("tp_reentry", False):
                 bk.blocks[s] = p.direction
             pnl = bk.close(s, px, kind, why, venue, data_source=q.data_source, price_time=iso(q.ts))
             _route(cfg, s, mkt, "close_long" if side == "long" else "close_short", qty, px)
             events.append(f"{s} 平{('多' if side == 'long' else '空')} @ {px:g}（{why}·实时，盈亏 {pnl:+.2f}）")
+        shield.set_open(bot_of(cfg), bk.positions)
         if events:
             bk.snapshot("；".join(events)[:240])
             export_paper_csv(cfg)
@@ -631,6 +665,8 @@ def _route(cfg, sym, market, action, qty, price):
     try:
         tr = _trader(cfg)
         spec = get_client(cfg["venue"]).perp_spec(sym) if market == "perp" else None
+        if spec is not None and (cfg.get("live") or {}).get("ioc_open") and action.startswith("open_"):
+            spec = {**spec, "ioc_cap": 0.0005 if shield.is_major(sym) else 0.001}
         res = tr.place_order(cfg, sym, market, action, qty, price, spec)
         _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
                    ref_price=price, status="sent", detail=str(res)[:300])
@@ -639,6 +675,9 @@ def _route(cfg, sym, market, action, qty, price):
         _log_order(cfg, mode="live", venue=cfg["venue"], symbol=sym, market=market, action=action, qty=qty,
                    ref_price=price, status="error", detail=str(e)[:300])
         return "error"
+
+
+_SHIELD_LAST: dict = {}  # bot -> 最近一次周期被熔断拦下的开仓
 
 
 def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
@@ -663,6 +702,7 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
         # 1b) 永续资金费（官方已结算费率；纸面账本记一笔 funding 流水）
         events_f = accrue_funding(cfg, bk)
         # 2) 离场：信号改变 / 触及止损
+        flipped: set = set()  # 本周期因信号反向而平掉、接下来要开反向仓的币（反手：仓位 × 0.7、止损 k=0.9）
         for s, p in list(bk.positions.items()):
             if s not in prices:
                 continue
@@ -671,12 +711,11 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
             row = rows.get(s)
             if row and row.get("side") != p.side and s not in bk.halts:
                 reason = "信号反转" if row.get("side") != "flat" else "信号转空仓"
-            elif (p.side == "long" and px <= p.stop_price) or (p.side == "short" and px >= p.stop_price):
-                reason = "ATR止损"
-                bk.blocks[s] = p.direction
-            elif take_profit_hit(p, px, st):
-                reason = "止盈"
-                if not st.get("tp_reentry", False):
+                if row.get("side") in ("long", "short"):
+                    flipped.add(s)
+            else:
+                reason = stop_reason(cfg, bk, p, px)
+                if reason and (reason != "止盈" or not st.get("tp_reentry", False)):
                     bk.blocks[s] = p.direction
             if reason:
                 pnl = bk.close(s, px, kind, reason, venue, data_source=q.data_source, price_time=iso(q.ts))
@@ -690,6 +729,10 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
         # 3) 入场（多个新仓按剩余总敞口额度等比缩放，并预留手续费）
         eq = bk.equity()
         want = {}
+        guard_hits: dict = {}
+        room0 = eq * rk["max_gross_exposure"] - bk.gross()
+        dd_now = shield.daily_drawdown(bk)["now"] if shield.enabled(cfg, "dyn_size") else 0.0
+        need_snap = shield.enabled(cfg, "breakers") or shield.enabled(cfg, "dyn_size") or st.get("stop_mode") == "micro"
         for s in cfg["symbols"]:
             r = rows.get(s)
             if not r or s in bk.positions or s in bk.halts or r["signal"] == 0 or block_active(bk, s, r) or r.get("trend_ok") is False or r.get("regime_ok") is False or r.get("chop_ok") is False or r.get("state") == "short_paused":
@@ -705,9 +748,37 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
             if r["signal_market"] != r["market"]:
                 errors[s] = f"{r['market']} K 线不可用，跳过入场"
                 continue
+            if room0 < 1.0:
+                continue  # 总敞口已满：不必再取实时 ATR
+            snap = None
+            if need_snap:
+                try:
+                    snap = ratr.snapshot(venue, s, r["market"])
+                except Exception as e:  # noqa: BLE001 — 拿不到实时 ATR：熔断只用推送价判断
+                    log.warning("R-ATR 快照失败 %s：%s", s, e)
+            hits = shield.gate(cfg, bk, s, snap)
+            if hits:
+                guard_hits[s] = hits
+                continue
             nvm = float(r.get("name_vol_mult", 1.0) or 1.0)  # 单币波动率封顶（compute_signals 已算）
-            z = size(side=r["side"], equity=eq, price=px, atr=r["atr"], max_risk=rk["max_risk_per_trade"] * nvm,
-                     max_weight=rk["max_weight_per_name"] * nvm, atr_mult=st["atr_stop_mult"])
+            atr_eff, risk_k, w_k = r["atr"], 1.0, 1.0
+            if st.get("stop_mode") == "micro":
+                rr = (snap or {}).get("r") or {}
+                if not (rr.get("1m") and rr.get("5m") and rr.get("15m")):
+                    errors[s] = "微观止损需要 1m/5m/15m 实时 ATR，暂时拿不到，跳过入场"
+                    continue
+                b_ = shield._book.get((venue, s)) or {}  # noqa: SLF001
+                spread = (b_["ask"] - b_["bid"]) if b_.get("ask") and b_.get("bid") else None
+                ms = ratr.mm_stop(px, rr["1m"], rr["5m"], rr["15m"], 2 * bk.fee_for(r["market"]), spread, reversal=s in flipped)
+                atr_eff = ms["d_stop"] / float(st["atr_stop_mult"])
+            if shield.enabled(cfg, "dyn_size"):
+                m = shield.size_mult(side=r["side"], snap=snap, dd=dd_now, flip=s in flipped)["mult"]
+                if m <= 0:
+                    continue
+                risk_k, w_k = m, min(1.0, m)
+            z = size(side=r["side"], equity=eq, price=px, atr=atr_eff,
+                     max_risk=min(0.05, rk["max_risk_per_trade"] * nvm * risk_k),
+                     max_weight=rk["max_weight_per_name"] * nvm * w_k, atr_mult=st["atr_stop_mult"])
             if z.notional > 0:
                 want[s] = (r, px, kind, z, q)
         room = eq * rk["max_gross_exposure"] - bk.gross()
@@ -722,6 +793,8 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
             _route(cfg, s, r["market"], "open_long" if r["side"] == "long" else "open_short", qty, px)
             events.append(f"{s} 开{('多' if r['side'] == 'long' else '空')}·{MARKET_CN.get(r['market'], r['market'])} {qty:.6g} @ {px:g}，止损 {z.stop_price:.6g}")
         opened = {s for s in want if s in bk.positions and alloc.get(s, 0) >= 1.0}
+        shield.set_open(bot_of(cfg), bk.positions)
+        _SHIELD_LAST[bot_of(cfg)] = {"time": iso(utcnow()), "blocked": guard_hits}
         # 4) 每根新收盘 K 线调仓一次（rebalance_band；公式与回测第 2c 步相同，见 qtw/rebalance.py）
         events += _rebalance(cfg, bk, rows, opened, errors)
         # 5) 信号变化日志（旧 → 新 + 本周期对该标的的动作）
@@ -736,7 +809,8 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
         events += events_f
         snap = bk.snapshot(note or ("; ".join(events)[:240] if events else "无变化"))
         export_paper_csv(cfg)
-        return {"bot": bot_of(cfg), "time": snap["time"], "time_la": la(utcnow()), "time_sh": sh(utcnow()), "events": events, "errors": errors, "snapshot": snap}
+        return {"bot": bot_of(cfg), "time": snap["time"], "time_la": la(utcnow()), "time_sh": sh(utcnow()), "events": events,
+                "errors": errors, "snapshot": snap, "shield": {k: [h["level"] + " " + h["name"] for h in v] for k, v in guard_hits.items()}}
 
 
 
@@ -825,6 +899,8 @@ def _rebalance(cfg, bk, rows: dict, opened: set, errors: dict) -> list[str]:
         s, px = it["symbol"], it["price"]
         p = bk.positions[s]
         kind, q = kinds[s]
+        if it["delta_usdt"] > 0 and shield.gate(cfg, bk, s):
+            continue  # 熔断中不加仓（减仓照常）
         new_qty = max(0.0, p.qty + it["delta_usdt"] / px)
         side, mkt = p.side, p.market
         res = bk.resize(s, new_qty, px, kind, f"调仓（目标 {it['target_usdt']:.2f} USDT，偏离>{float(st['rebalance_band']):.0%}）",

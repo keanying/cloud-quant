@@ -257,3 +257,9 @@ button.tile:hover { border-color: #C9D6CD; }
   .w-side { flex: 1 1 100%; }
   .toast { right: 12px; bottom: 96px; }
 }
+
+/* 极端行情风控开关行 */
+.shrow { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.shsw { display: inline-flex; gap: 6px; align-items: center; font-size: .86rem; color: var(--muted); white-space: nowrap; }
+.inp.sm { height: 32px; width: auto; padding: 0 8px; font-size: .84rem; }
+.shield-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

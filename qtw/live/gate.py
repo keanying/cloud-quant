@@ -62,6 +62,11 @@ def order_request(symbol: str, market: str, action: str, qty: float, price: floa
     p = {"contract": pair, "price": "0", "tif": "ioc", "size": -n if action in ("open_short", "close_long") else n}
     if action in ("close_short", "close_long"):
         p["reduce_only"] = True
+    elif spec:
+        from .okx import ioc_price
+        px = ioc_price("sell" if p["size"] < 0 else "buy", price, spec)
+        if px:
+            p["price"] = px  # 限价 IOC 开仓：价格帽以外不成交
     return "/futures/usdt/orders", p
 
 

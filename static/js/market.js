@@ -82,7 +82,41 @@
         <div><span>下次检查</span><b class="num">${esc(r.next_check_sh || "—")}</b></div></div>
       ${why ? `<p class="muted" style="margin:0;font-size:.9rem">${esc(why)}</p>` : ""}
       ${r.warning ? `<div class="warnbox">${esc(r.warning)}</div>` : ""}
-      ${r.flow ? `<details class="more"><summary>买卖力量（主动量策略的依据）</summary><div class="in">${flowBox(r.flow)}</div></details>` : ""}`;
+      ${r.flow ? `<details class="more"><summary>买卖力量（主动量策略的依据）</summary><div class="in">${flowBox(r.flow)}</div></details>` : ""}
+      ${ratrBox()}`;
+  }
+
+  /** 实时波动（R-ATR）与风控：熔断状态、各周期实时 ATR、ρ、毫米级止损宽度、方案杠杆（仅参考）。 */
+  let rt = { key: "", d: null, err: "" };
+  function ratrBox() {
+    const d = rt.key === `${S.bot}:${sel()}` ? rt.d : null;
+    if (!d) return rt.err && rt.key === `${S.bot}:${sel()}` ? `<p class="muted2" style="font-size:.84rem;margin:0">实时波动暂时拿不到：${esc(rt.err)}</p>` : "";
+    const x = d.ratr || {}, r = x.r || {}, px = x.price, lv = x.levels || [];
+    const pc = (v) => (fin(v) && fin(px) && px > 0 ? `${((v / px) * 100).toFixed(3)}%` : "");
+    const dir = (v) => (v > 0 ? '<span class="up">向上</span>' : v < 0 ? '<span class="down">向下</span>' : "—");
+    const ms = x.mm_stop, lev = x.spec_leverage || {}, md = x.macro_dir || {};
+    const status = !d.switches.breakers ? '<span class="tag gray">熔断已关闭</span>' : lv.length ? lv.map((y) => `<span class="tag warn" title="${esc(y.why)}">${esc(y.name)}</span>`).join(" ") : '<span class="tag up">正常，可以开仓</span>';
+    const t = tip("实时波动怎么算", ["R-ATR = max(平滑后的真实波幅, 0.65 × 正在走的这根 K 线的波幅)：插针时不用等 K 线收盘就能反应",
+      ["ρ_micro", "1 分钟实时波动 ÷ 15 分钟常态（换算到 1 分钟）。≈1 正常，> 2.8 视为插针，暂停开仓"],
+      ["ρ_macro", "1 小时实时波动 ÷ 日线常态（换算到 1 小时）。> 1.5 波动放大，> 2.5 宏观冲击；打开动态仓位时按它缩小仓位"],
+      ["毫米级止损", "0.6 × 5m R-ATR + 0.4 × √5 × 1m R-ATR，再乘 1.15；不小于 1.4 × 1m R-ATR 和双边手续费的 2 倍，不大于 1.6 × 15m R-ATR"],
+      { warn: "「方案杠杆」是方案公式算出来的数（每笔风险 0.5%、BTC/ETH 上限 8 倍、其他 4 倍），本系统没有启用，实际仍是 1 倍。" }]);
+    return `<details class="more" data-d="ratr" ${opened.has("ratr") ? "open" : ""}><summary>实时波动与风控</summary><div class="in">
+      <div class="shield-bar">${status}${t}</div>
+      <div class="list">${["1m", "5m", "15m", "1h", "1d"].map((k) => `<div class="it"><span>${k} 实时 ATR</span><b class="num">${fin(r[k]) ? fp(r[k]) : "—"} <small class="muted2">${pc(r[k])}</small></b></div>`).join("")}
+        <div class="it"><span>ρ_micro（插针）</span><b class="num ${x.rho_micro > 2.8 ? "down" : ""}">${fin(x.rho_micro) ? x.rho_micro.toFixed(2) : "—"}</b></div>
+        <div class="it"><span>ρ_macro（大周期波动）</span><b class="num ${x.rho_macro > 1.5 ? "down" : ""}">${fin(x.rho_macro) ? x.rho_macro.toFixed(2) : "—"}</b></div>
+        <div class="it"><span>大周期方向（日线 / 小时线）</span><b>${dir(md["1d"])} / ${dir(md["1h"])}</b></div>
+        <div class="it"><span>毫米级止损宽度</span><b class="num">${ms ? `${fp(ms.d_stop)} <small class="muted2">${pc(ms.d_stop)}</small>` : "—"}</b></div>
+        <div class="it"><span>方案杠杆（按${x.side === "short" ? "做空" : "做多"}算，仅参考）</span><b class="num">${fin(lev.l_eff) ? `${lev.l_eff.toFixed(2)}× <small class="muted2">实际 1×</small>` : "—"}</b></div></div></div></details>`;
+  }
+  const opened = new Set();
+  async function loadRatr(el) {
+    const key = `${S.bot}:${sel()}`;
+    const row = ((S.sig[S.bot] || {}).rows || []).find((x) => x.symbol === sel()) || {};
+    try { const d = await Q.api(`/api/shield?symbol=${encodeURIComponent(sel())}&ratr=1&side=${row.side === "short" ? "short" : "long"}&${Q.botQ()}`); if (key === `${S.bot}:${sel()}`) rt = { key, d, err: "" }; }
+    catch (e) { rt = { key, d: null, err: e.message }; }
+    if (key === `${S.bot}:${sel()}` && el.isConnected) paint(el);
   }
 
   /** 多周期主动买卖量：综合分刻度 + 8 个周期的热力格。 */
@@ -181,8 +215,9 @@
   function paint(el) {
     const set = (id, h) => { const x = $(id, el); if (x && x._h !== h) { x.innerHTML = h; x._h = h; } };
     set("#mList", list()); set("#mDetail", detail());
+    $$("#mDetail details[data-d]", el).forEach((d) => (d.ontoggle = () => { d.open ? opened.add(d.dataset.d) : opened.delete(d.dataset.d); }));
     $$("#mList [data-sym]", el).forEach((tr) => {
-      const go = () => { S.marketSym = tr.dataset.sym; paint(el); loadChart(el); };
+      const go = () => { S.marketSym = tr.dataset.sym; paint(el); loadChart(el); loadRatr(el); };
       tr.onclick = go; tr.onkeydown = (e) => { if (e.key === "Enter") go(); };
     });
     Q.paintPx(el);
@@ -200,11 +235,12 @@
       loadChart(el);
       Q.every(3000, () => pollForming(el));
       const b = Q.bot();
+      loadRatr(el);
       if (b && (b.enabled || b.id === "main")) { await Q.signals(b.id); paint(el); }
       else { $("#mDetail", el).innerHTML = Q.head("系统判断") + '<div class="empty">这个机器人还没打开，打开后才会判断</div>'; }
     },
     async refresh(el) {
-      const b = Q.bot(); if (b && (b.enabled || b.id === "main")) await Q.signals(b.id); paint(el);
+      const b = Q.bot(); if (b && (b.enabled || b.id === "main")) await Q.signals(b.id); paint(el); loadRatr(el);
       // 这个周期没有实时推送时，定时补上刚收盘的 K 线（不重建图表，缩放位置不变）
       if (cs && Date.now() - liveAt > 20000) {
         const key = loadedKey;

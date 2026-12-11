@@ -1032,3 +1032,43 @@ def legacy_paths():
     """旧链接兼容：统一跳到新前端。"""
     from fastapi.responses import RedirectResponse
     return RedirectResponse("/#/auto")
+
+
+# 2026-12-11：极端行情风控状态（四级熔断 / 当日回撤 / 移动止损 / 实时 ATR）
+@app.get("/api/shield")
+def shield_status(bot: str = "main", symbol: str = "", ratr: int = 0, side: str = "long"):
+    from . import engine as E, ratr as RA, shield as SH
+    try:
+        cfg = S.bot_cfg(S.load(), bot)
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    bk = E.book(cfg)
+    st = cfg["strategy"]
+    syms = list(dict.fromkeys(list(cfg["symbols"]) + list(bk.positions)))
+    if symbol:
+        symbol = symbol.upper()
+    out = {"bot": bot, "venue": cfg["venue"],
+           "switches": {k: st.get(k, SH.DEFAULTS[k]) for k in SH.DEFAULTS},
+           "ioc_open": bool((cfg.get("live") or {}).get("ioc_open")),
+           "account": SH.bot_levels(bk), "drawdown": SH.daily_drawdown(bk),
+           "symbols": {s: SH.symbol_levels(cfg["venue"], s) for s in syms},
+           "feed": {s: SH.feed(cfg["venue"], s) for s in syms},
+           "trail": {s: v for s, v in SH.trail_info(bot).items() if s in bk.positions},
+           "last_cycle": E._SHIELD_LAST.get(bot) or {}}
+    if symbol and ratr:
+        try:
+            snap = RA.snapshot(cfg["venue"], symbol, "perp")
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"实时 ATR 取数失败：{e}") from e
+        px = snap.get("price")
+        r = snap["r"]
+        info = {"r": r, "rho_micro": snap["rho_micro"], "rho_macro": snap["rho_macro"], "macro_dir": snap["macro_dir"],
+                "price": px, "errors": snap["errors"], "levels": SH.symbol_levels(cfg["venue"], symbol, snap)}
+        if px and r.get("1m") and r.get("5m") and r.get("15m"):
+            bk_fee = 2 * bk.fee_for("perp")
+            ms = RA.mm_stop(px, r["1m"], r["5m"], r["15m"], bk_fee)
+            mult = SH.size_mult(side="short" if side == "short" else "long", snap=snap, dd=out["drawdown"]["now"], flip=False)
+            info["mm_stop"], info["side"] = ms, "short" if side == "short" else "long"
+            info["spec_leverage"] = RA.spec_leverage(px, ms["d_stop"], mult["mult"], SH.is_major(symbol))
+        out["ratr"] = info
+    return ok(out)

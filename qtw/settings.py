@@ -66,6 +66,14 @@ DEFAULTS: dict[str, Any] = {
         # tp_reentry = False：止盈后像止损一样锁定，信号改变前不再开同向仓；True：下一根若信号仍在则按新 ATR 重新开仓。0=关闭
         "tp_r": 0.0,
         "tp_reentry": False,
+        # 2026-12-11：极端行情风控（qtw/shield.py、qtw/ratr.py）。breakers = 四级熔断（插针 / 盘口 / 连亏 / 数据异常时不开新仓，
+        # 从不拦平仓）；dyn_size = 动态仓位（大周期方向 × 宏观波动 ρ_macro × 当日回撤 × 反手折扣，只作用在单笔风险，单币 20% 不变）；
+        # trailing = 四阶梯移动止损（0.7R 保本、1.2R 起按 5m R-ATR 追、2.5R 起按 1m R-ATR 锁）；stop_mode = bar（本周期 ATR 止损）
+        # / micro（1m/5m/15m 实时 ATR 毫米级止损，止损很近、只适合短周期）。后三项没有长历史回测，默认关闭
+        "breakers": True,
+        "dyn_size": False,
+        "trailing": False,
+        "stop_mode": "bar",
         # 2026-11-11：持仓调仓（每根新收盘 K 线一次）。目标名义 = min(权益×单笔风险/现有止损距离%, 权益×单币权重)，
         # 再按总敞口等比缩放；|当前−目标|/目标 > rebalance_band 才调，先减后加，止损不变（见 qtw/rebalance.py）。
         # 真实费率（现货 10 / 永续 5.1 bps）：前 6 段选出 0.1，后 6 段（未参与选择）OKX +33.6% vs 基线 +29.4%，
@@ -143,6 +151,9 @@ DEFAULTS: dict[str, Any] = {
         "confirm_phrase": "",
         "okx_demo": True,  # OKX 模拟盘 (x-simulated-trading: 1)
         "gate_testnet": True,
+        # 2026-12-11：实盘开仓用限价 IOC 代替市价，价格帽 BTC/ETH 0.05%、其他 0.10%（成交不了就不开，绝不追价）。
+        # 平仓 / 止损仍用市价，保证能出场。默认关闭
+        "ioc_open": False,
     },
 }
 
@@ -248,6 +259,11 @@ def validate(s: dict) -> dict:
     if st["tp_r"] and not 0.5 <= st["tp_r"] <= 20:
         raise ValueError("止盈倍数需为 0（关闭）或 0.5–20 R")
     st["tp_reentry"] = bool(st.get("tp_reentry", False))
+    for k_, d_ in (("breakers", True), ("dyn_size", False), ("trailing", False)):
+        st[k_] = bool(st.get(k_, d_))
+    st["stop_mode"] = str(st.get("stop_mode") or "bar")
+    if st["stop_mode"] not in ("bar", "micro"):
+        raise ValueError("止损模式只能是 bar（本周期 ATR）或 micro（实时毫米级）")
     st["rebalance_band"] = float(st.get("rebalance_band", 0) or 0)
     if st["rebalance_band"] and not 0.05 <= st["rebalance_band"] <= 2:
         raise ValueError("调仓阈值需为 0（关闭）或 0.05–2（即 5%–200%）")
@@ -281,6 +297,7 @@ def validate(s: dict) -> dict:
     if not 1 <= len(syms) <= 30:
         raise ValueError("标的数量需在 1–30 之间")
     s["symbols"] = list(dict.fromkeys(syms))
+    s["live"]["ioc_open"] = bool(s["live"].get("ioc_open", False))
     if s["live"]["mode"] not in ("paper", "live"):
         raise ValueError("模式只能是 paper 或 live")
     s["worker"]["interval_sec"] = max(60, int(s["worker"]["interval_sec"]))

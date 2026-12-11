@@ -112,6 +112,38 @@
         <div class="it"><span>多久调一次（小时）</span><input class="inp" style="width:110px" data-k="autotune.every_hours" type="number" min="6" max="168" value="${esc(val("autotune.every_hours") ?? 24)}"></div></div></section>`;
   }
 
+  /** 极端行情风控：每个机器人四个开关（熔断 / 动态仓位 / 移动止损 / 止损方式），附加机器人没单独设时跟主策略一样。 */
+  const SH_DEF = { breakers: true, dyn_size: false, trailing: false, stop_mode: "bar" };
+  const shPath = (id, k) => (id === "main" ? `strategy.${k}` : `bots.${id}.strategy.${k}`);
+  const shVal = (id, k) => { const v = val(shPath(id, k)); return v ?? (id === "main" ? SH_DEF[k] : shVal("main", k)); };
+  function shieldCard() {
+    const ids = ["main", ...Object.keys(cfg.bots || {})];
+    const one = (id, k, label) => { const on = !!shVal(id, k);
+      return `<span class="shsw">${label}<button class="switch" role="switch" aria-checked="${on}" aria-label="${label}" data-shsw="${id}:${k}"><span></span></button></span>`; };
+    const row = (id) => {
+      const bb = (cfg.bots || {})[id] || {};
+      const name = id === "main" ? "主策略" : Q.botShort({ id, kind: (bb.strategy || {}).kind, name: bb.name });
+      const mode = shVal(id, "stop_mode");
+      return `<div class="it" style="flex-wrap:wrap;gap:8px 16px"><b style="color:var(--ink)">${esc(name)}</b>
+        <div class="shrow">${one(id, "breakers", "熔断")}${one(id, "dyn_size", "动态仓位")}${one(id, "trailing", "移动止损")}
+          <select class="inp sm" data-shsel="${id}" aria-label="${esc(name)} 止损方式"><option value="bar" ${mode === "bar" ? "selected" : ""}>止损按本周期 ATR</option><option value="micro" ${mode === "micro" ? "selected" : ""}>止损按实时 1m/5m ATR</option></select></div></div>`;
+    };
+    return `<section class="card">${Q.head("极端行情风控", "插针、暴涨暴跌、数据卡顿、连续止损时自动停止开新仓；止损和平仓永远照常执行", "",
+        tip("极端行情风控", [{ h: "熔断（默认打开）" },
+          ["L1 盘口变差", "永续买一卖一价差超过最近 1 小时中位数的 4 倍（且超过 0.05%）"],
+          ["L2 插针保护", "10 秒内涨跌超过 1.5%（BTC/ETH）/ 3%（其他），或 1 分钟波动远超 15 分钟常态（ρ_micro > 2.8）；120 秒后解除"],
+          ["L3 连亏 / 回撤", "30 分钟内 3 笔亏损止损、或同一个币来回被止损 → 停 30 分钟；当天亏超过 2.5% → 停到北京时间早上 8 点"],
+          ["L4 数据异常", "行情推送延迟超过 1 秒、报价 12 秒没更新、或最新价偏离标记价 0.5% 以上"],
+          { h: "可选（没有长期回测，默认关闭）" },
+          ["动态仓位", "顺着日线和小时线方向 ×1.2、逆着 ×0.5；大周期波动放大 ×0.65 / ×0.35；当天亏 1% 以上 ×0.5；反手 ×0.7。只放大单笔风险，每个币 20% 上限不变"],
+          ["移动止损", "赚到 0.7 倍止损距离时止损移到保本（含手续费）；1.2 倍起按 5 分钟实时波动跟随；2.5 倍起按 1 分钟实时波动锁利。止损只会往有利方向移动"],
+          ["实时 1m/5m ATR 止损", "止损贴近到 1–5 分钟的正常波动之外，适合短周期；4 小时策略用它会被频繁扫掉"],
+          { warn: "方案里的 8 倍（BTC/ETH）/ 4 倍杠杆没有启用：总仓位 ≤ 1 倍、永续 1 倍杠杆是约定的硬限制。页面「行情」里能看到方案算出的杠杆，仅供参考。" },
+          { note: "盘口深度（前 5 / 10 档）、交易所端条件止损单还没接入。" }]))}
+      <div class="list">${ids.map(row).join("")}
+        ${sw("live.ioc_open", "实盘开仓用限价单（防滑点）", "实盘开新仓时用限价 IOC 代替市价：最多比参考价差 0.05%（BTC/ETH）/ 0.10%（其他），成交不了就不开。平仓和止损仍用市价，保证能出场。纸面模拟不受影响")}</div></section>`;
+  }
+
   async function loadTunes(el) {
     const ids = ["main", ...Object.keys(cfg.bots || {})];
     const res = await Promise.all(ids.map((id) => Q.api(`/api/tune?bot=${encodeURIComponent(id)}`).catch(() => ({}))));
@@ -142,6 +174,7 @@
           <div class="list">${sw("realtime.tick_stops", "实时止损 / 止盈", "价格一碰到止损 / 止盈线就立刻平仓，不等 K 线收盘")}${sw("realtime.funding", "记录资金费", "永续合约每 8 小时收付一次资金费，按交易所官方费率记账")}
             <div class="it"><span>多久检查一次（秒）</span><input class="inp" style="width:110px" data-k="worker.interval_sec" type="number" min="60" value="${esc(val("worker.interval_sec"))}"></div></div>`)}</section>
       <div id="rTune">${tuneCard()}</div>
+      ${shieldCard()}
       <div class="row">${Object.entries(cfg.bots || {}).map(([id, b]) => botCard(id, b)).join("")}</div>
       <section class="card">${Q.head("危险操作", "这两个操作都不能撤销", "", tip("危险操作", ["重置主策略账户：清空模拟持仓和成交记录，资金回到起始资金（需先关闭自动交易）", "紧急停止：关闭自动交易和实盘开关，并平掉所有机器人的全部持仓"]))}
         <div class="btns"><button class="btn danger-line" data-reset="main">重置主策略账户</button><button class="btn danger" id="rKill">紧急停止</button></div></section>
@@ -156,6 +189,8 @@
       dirty[x.dataset.k] = v; render(el);
     }));
     $$("[data-sw]", el).forEach((x) => (x.onclick = () => { const k = x.dataset.sw; dirty[k] = !val(k); render(el); }));
+    $$("[data-shsw]", el).forEach((x) => (x.onclick = () => { const [id, k] = x.dataset.shsw.split(":"); dirty[shPath(id, k)] = !shVal(id, k); render(el); }));
+    $$("[data-shsel]", el).forEach((x) => (x.onchange = () => { dirty[shPath(x.dataset.shsel, "stop_mode")] = x.value; render(el); }));
     $$("[data-tf]", el).forEach((x) => (x.onchange = () => {
       const [id, t] = x.dataset.tf.split(":"), k = `bots.${id}.strategy.flow_tfs`;
       const cur = new Set(k in dirty ? dirty[k] : get(cfg, k) || TFS); x.checked ? cur.add(t) : cur.delete(t);
