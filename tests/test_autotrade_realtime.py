@@ -24,6 +24,7 @@ def _cfg(**st):
     c = copy.deepcopy(S.DEFAULTS)
     c["symbols"] = ["XUSDT"]
     c["strategy"].update(trend_ma=0, short_breaker_bars=0, btc_regime_ma=0, rebalance_band=0, **st)
+    c["risk"]["leverage_max"] = 1  # 这些测试验证 1 倍规则；杠杆见 tests/test_leverage.py
     return c
 
 
@@ -42,7 +43,7 @@ def bk(tmp_path, monkeypatch):
 # ---------- 配置 ----------
 def test_defaults_trade_both_sides_on_perp():
     assert S.DEFAULTS["strategy"]["exec_market"] == "perp"
-    assert S.DEFAULTS["risk"]["perp_leverage"] == 1
+    assert S.DEFAULTS["risk"]["leverage_min"] == 10 and S.DEFAULTS["risk"]["leverage_max"] == 100
     assert market_of(1, "perp") == market_of(-1, "perp") == "perp" and market_of(0, "perp") == "-"
     assert market_of(1) == "spot" and market_of(-1) == "perp"  # 旧调用方默认 split
     s, p = [1, 1, 0, -1, 1], [-1, 1, 1, -1, 0]

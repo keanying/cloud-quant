@@ -433,7 +433,8 @@ def backtest(cfg: dict, days: int = 30) -> dict:
                                "pnl_usdt": pnl - q["fee_in"], "fees_usdt": q["fee_in"] + fee * q["qty"] * o,
                                "return_pct": q["dir"] * (o / q["entry"] - 1) - 2 * fee, "bars_held": i - q["i"], "status": "closed"})
                 del pos[s]
-        room = eq_open * float(rk["max_gross_exposure"]) - sum(q["qty"] * mark[s] for s, q in pos.items())
+        from . import leverage as LV
+        lev = LV.params(rk, "perp")
         want_new = {}
         for s in px:
             w = int(sig[s][i - 1])
@@ -442,31 +443,38 @@ def backtest(cfg: dict, days: int = 30) -> dict:
                 if not np.isfinite(atr) or atr <= 0:
                     continue
                 z = size(side="long" if w > 0 else "short", equity=eq_open, price=mark[s], atr=float(atr),
-                         max_risk=rk["max_risk_per_trade"], max_weight=rk["max_weight_per_name"], atr_mult=st["atr_stop_mult"])
+                         max_risk=rk["max_risk_per_trade"], max_weight=rk["max_weight_per_name"], atr_mult=st["atr_stop_mult"], lev=lev)
                 want_new[s] = (w, z)
             if lock.get(s) is not None and int(sig[s][i - 1]) != lock[s]:
                 lock.pop(s, None)
-        tot = sum(z.notional for _, z in want_new.values())
-        k = min(1.0, max(0.0, room) / tot) if tot > 0 else 0.0
+        alloc = LV.allocate({s: z for s, (_, z) in want_new.items()}, equity=eq_open, rk=rk,
+                            gross=sum(q["qty"] * mark[s] for s, q in pos.items()),
+                            open_margin=sum(q["qty"] * mark[s] / q["lev"] for s, q in pos.items()),
+                            open_risk=sum(LV.pos_risk("long" if q["dir"] > 0 else "short", q["qty"], mark[s], q["stop"]) for s, q in pos.items()), fee=fee)
         for s, (w, z) in want_new.items():
-            notional = z.notional * k
+            notional = alloc[s]
             if notional < 5:
                 continue
             qty = notional / mark[s]
             fin = fee * notional
             cash -= fin
-            pos[s] = {"dir": w, "qty": qty, "entry": mark[s], "stop": z.stop_price, "i": i, "fee_in": fin,
+            pos[s] = {"dir": w, "qty": qty, "entry": mark[s], "stop": z.stop_price, "i": i, "fee_in": fin, "lev": z.leverage, "liq": z.liq_price,
                       "rec": {"symbol": s, "market": "perp", "side": "long" if w > 0 else "short", "entry_time": t.isoformat(),
-                              "entry_price": mark[s], "qty": qty, "notional_usdt": notional, "stop_price": z.stop_price}}
+                              "entry_price": mark[s], "qty": qty, "notional_usdt": notional, "stop_price": z.stop_price,
+                              "leverage": z.leverage, "liq_price": z.liq_price}}
         # 2) 本根内的止损
         for s in list(pos):
             q, row = pos[s], px[s].iloc[i]
             hit = (q["dir"] > 0 and row["low"] <= q["stop"]) or (q["dir"] < 0 and row["high"] >= q["stop"])
             if hit and np.isfinite(row["open"]):
                 fill = min(row["open"], q["stop"]) if q["dir"] > 0 else max(row["open"], q["stop"])
+                sd_ = "long" if q["dir"] > 0 else "short"
+                liq_hit = bool(q["liq"]) and LV.crossed(sd_, row["open"], q["liq"])
+                if liq_hit:  # 逐仓：开盘直接跳过强平价 → 保证金亏光
+                    fill = LV.bankrupt_price(sd_, q["entry"], q["lev"])
                 pnl = q["dir"] * q["qty"] * (fill - q["entry"]) - fee * q["qty"] * fill
                 cash += pnl
-                trades.append({**q["rec"], "exit_time": t.isoformat(), "exit_price": fill, "exit_reason": "ATR止损",
+                trades.append({**q["rec"], "exit_time": t.isoformat(), "exit_price": fill, "exit_reason": "强平" if liq_hit else "ATR止损",
                                "pnl_usdt": pnl - q["fee_in"], "fees_usdt": q["fee_in"] + fee * q["qty"] * fill,
                                "return_pct": q["dir"] * (fill / q["entry"] - 1) - 2 * fee, "bars_held": i - q["i"], "status": "closed"})
                 lock[s] = q["dir"]
@@ -485,7 +493,8 @@ def backtest(cfg: dict, days: int = 30) -> dict:
                        "fees_usdt": q["fee_in"], "return_pct": q["dir"] * (c / q["entry"] - 1) - fee, "bars_held": len(T) - 1 - q["i"], "status": "open"})
     ec = pd.DataFrame(curve)
     tr = pd.DataFrame(trades, columns=["symbol", "market", "side", "entry_time", "entry_price", "qty", "notional_usdt", "stop_price", "exit_time",
-                                       "exit_price", "exit_reason", "pnl_usdt", "fees_usdt", "return_pct", "bars_held", "status"])
+                                       "exit_price", "exit_reason", "pnl_usdt", "fees_usdt", "return_pct", "bars_held", "status",
+                                       "leverage", "liq_price"])
     closed = tr[tr["status"] == "closed"]
     r = ec["equity"].pct_change().dropna()
     bpy = BARS_PER_YEAR["5m"]
@@ -508,6 +517,8 @@ def backtest(cfg: dict, days: int = 30) -> dict:
         "profit_factor": float(gpos / gneg) if gneg > 0 else float("nan"),
         "avg_bars_held": float(closed.bars_held.mean()) if len(closed) else float("nan"),
         "fees_usdt": float(tr["fees_usdt"].sum()), "stop_exits": int((closed.exit_reason == "ATR止损").sum()), "take_profit_exits": 0,
+        "liquidations": int((closed.exit_reason == "强平").sum()),
+        "avg_leverage": float(tr["leverage"].mean()) if len(tr) else float("nan"),
         "avg_gross_exposure_pct": float((ec["gross_exposure"] / ec["equity"]).mean()) if len(ec) else 0.0,
         "benchmark": f"{btc} 永续买入持有", "benchmark_return": bh, "exec_market": "perp",
         "signal_rule": f"多周期主动买卖量：{'/'.join(used)}（回测不含 1m：无公开历史）；入场 ±{p['flow_entry']}，离场 {p['flow_exit']}，一致度 ≥ {p['flow_min_agree']}",

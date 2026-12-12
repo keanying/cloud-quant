@@ -95,6 +95,11 @@ def ioc_price(side: str, price: float, spec: dict | None) -> str | None:
     return f"{n * tick:.{dec}f}"
 
 
+def lever_str(spec: dict | None) -> str:
+    """逐仓杠杆（engine 按止损距离选好放在 spec["lever"]；没有则 1 倍）。"""
+    return str(int(max(1, min(125, float((spec or {}).get("lever") or 1)))))
+
+
 class OkxTrader:
     def __init__(self, keys: dict, demo: bool = True):
         self.keys, self.demo = keys, demo
@@ -108,7 +113,7 @@ class OkxTrader:
         require(cfg, "okx")
         if market == "perp" and action in ("open_short", "open_long"):
             _send(build(self.keys, "POST", "/api/v5/account/set-leverage",
-                        {"instId": f"{symbol[:-4]}-USDT-SWAP", "lever": "1", "mgnMode": "isolated"}, self.demo))
+                        {"instId": f"{symbol[:-4]}-USDT-SWAP", "lever": lever_str(spec), "mgnMode": "isolated"}, self.demo))
         return _send(build(self.keys, "POST", "/api/v5/trade/order",
                            order_payload(symbol, market, action, qty, price, spec), self.demo))
 

@@ -16,6 +16,7 @@ def _cfg(band=0.1):
     c = copy.deepcopy(S.DEFAULTS)
     c["symbols"] = ["XUSDT"]
     c["strategy"].update(trend_ma=0, short_breaker_bars=0, rebalance_band=band)
+    c["risk"]["leverage_max"] = 1  # 这些测试验证 1 倍规则；杠杆见 tests/test_leverage.py
     return c
 
 

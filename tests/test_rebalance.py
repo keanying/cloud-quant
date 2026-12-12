@@ -16,7 +16,7 @@ from test_backtest import book as synth_book  # noqa: E402  测试专用确定�
 
 def _cfg(band=0.1, mode="stop"):
     c = S.load()
-    return {**c, "strategy": {**c["strategy"], "rebalance_band": band, "rebalance_mode": mode}}
+    return {**c, "strategy": {**c["strategy"], "rebalance_band": band, "rebalance_mode": mode}, "risk": {**c["risk"], "leverage_max": 1}}
 
 
 def test_default_band_is_on_and_validated():

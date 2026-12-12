@@ -33,7 +33,9 @@ def book(n_sym=2, n=600):
 
 
 def cfg():
-    return S.load()
+    c = S.load()
+    c["risk"]["leverage_max"] = 1  # 这些测试验证 1 倍规则；杠杆见 tests/test_leverage.py
+    return c
 
 
 def test_combine_rule():

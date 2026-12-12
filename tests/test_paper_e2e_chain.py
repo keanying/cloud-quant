@@ -13,6 +13,7 @@ from qtw.paper import PaperBook
 def _cfg():
     c = copy.deepcopy(S.DEFAULTS)
     c["symbols"] = ["BTCUSDT", "ETHUSDT"]
+    c["risk"]["leverage_max"] = 1  # 1 倍规则的端到端链路；杠杆见 tests/test_leverage.py
     return c
 
 

@@ -37,6 +37,8 @@ class Position:
     signal_bar: str
     venue: str = ""
     mark_source: str = ""
+    leverage: float = 1.0  # 逐仓杠杆（1 = 不开杠杆 / 现货）
+    liq_price: float = 0.0  # 逐仓强平价（0 = 不会强平）
 
     @property
     def direction(self) -> int:
@@ -135,10 +137,11 @@ class PaperBook:
             self.starting = float(st.get("starting_equity_usdt", starting_equity))
             self.realized = float(st.get("realized_usdt", self.starting))
             self.created = st.get("created_at", iso(utcnow()))
-            self.positions = {r["symbol"]: Position(**{k: r[k] for k in POS_COLS}) for r in
+            self.positions = {r["symbol"]: Position(**{k: r[k] for k in POS_COLS if k in r}) for r in
                               self._q("SELECT * FROM paper_positions")}
             for p in self.positions.values():
                 p.venue, p.mark_source = p.venue or "", p.mark_source or ""
+                p.leverage, p.liq_price = float(p.leverage or 1.0), float(p.liq_price or 0.0)
             healed = self._heal_venues()
             self.blocks = {r["symbol"]: int(r["blocked_signal"]) for r in self._q("SELECT * FROM paper_blocks")}
             self.halts = {r["symbol"] for r in self._q("SELECT symbol FROM paper_halts")}
@@ -195,6 +198,15 @@ class PaperBook:
     def gross(self) -> float:
         return sum(abs(p.qty * p.mark_price) for p in self.positions.values())
 
+    def margin(self) -> float:
+        """逐仓保证金合计（名义 / 杠杆；1 倍时 = 名义）。"""
+        return sum(abs(p.qty * p.mark_price) / max(1.0, float(p.leverage or 1.0)) for p in self.positions.values())
+
+    def open_risk(self) -> float:
+        """按当前止损算的剩余风险合计（止损已在盈利一侧的不计）。"""
+        from .leverage import pos_risk
+        return sum(pos_risk(p.side, p.qty, p.mark_price, p.stop_price) for p in self.positions.values())
+
     def net(self) -> float:
         return sum(p.direction * p.qty * p.mark_price for p in self.positions.values())
 
@@ -206,14 +218,14 @@ class PaperBook:
                 p.mark_price, p.mark_time, p.mark_source = price, when, source or p.mark_source
 
     def open(self, *, symbol, market, side, qty, price, price_kind, stop, signal_bar, reason, venue, mode="paper",
-             data_source="", price_time=""):
+             data_source="", price_time="", leverage: float = 1.0, liq_price: float = 0.0):
         with _LOCK, db.tx(self.conn) as c:
             notional = qty * price
             fee = notional * self.fee_for(market)
             self.realized -= fee
             now = iso(utcnow())
             self.positions[symbol] = Position(symbol, market, side, qty, price, now, stop, price, now, notional, fee,
-                                              signal_bar, venue, data_source)
+                                              signal_bar, venue, data_source, float(leverage or 1.0), float(liq_price or 0.0))
             _ins(c, "paper_fills", dict(time=now, symbol=symbol, market=market, side="buy" if side == "long" else "sell",
                                         action="open", qty=qty, price=price, price_kind=price_kind, notional_usdt=notional,
                                         fee_usdt=fee, realized_pnl_usdt=-fee, reason=reason, mode=mode, venue=venue,

@@ -100,7 +100,7 @@
       ["ρ_micro", "1 分钟实时波动 ÷ 15 分钟常态（换算到 1 分钟）。≈1 正常，> 2.8 视为插针，暂停开仓"],
       ["ρ_macro", "1 小时实时波动 ÷ 日线常态（换算到 1 小时）。> 1.5 波动放大，> 2.5 宏观冲击；打开动态仓位时按它缩小仓位"],
       ["毫米级止损", "0.6 × 5m R-ATR + 0.4 × √5 × 1m R-ATR，再乘 1.15；不小于 1.4 × 1m R-ATR 和双边手续费的 2 倍，不大于 1.6 × 15m R-ATR"],
-      { warn: "「方案杠杆」是方案公式算出来的数（每笔风险 0.5%、BTC/ETH 上限 8 倍、其他 4 倍），本系统没有启用，实际仍是 1 倍。" }]);
+      { warn: "「方案杠杆」是方案公式算出来的数（每笔风险 0.5%、BTC/ETH 上限 8 倍、其他 4 倍），仅供参考；本系统实际按策略止损距离在设置的上下限（默认 10–100 倍）之间选，见自动交易页持仓表。" }]);
     return `<details class="more" data-d="ratr" ${opened.has("ratr") ? "open" : ""}><summary>实时波动与风控</summary><div class="in">
       <div class="shield-bar">${status}${t}</div>
       <div class="list">${["1m", "5m", "15m", "1h", "1d"].map((k) => `<div class="it"><span>${k} 实时 ATR</span><b class="num">${fin(r[k]) ? fp(r[k]) : "—"} <small class="muted2">${pc(r[k])}</small></b></div>`).join("")}
@@ -108,7 +108,7 @@
         <div class="it"><span>ρ_macro（大周期波动）</span><b class="num ${x.rho_macro > 1.5 ? "down" : ""}">${fin(x.rho_macro) ? x.rho_macro.toFixed(2) : "—"}</b></div>
         <div class="it"><span>大周期方向（日线 / 小时线）</span><b>${dir(md["1d"])} / ${dir(md["1h"])}</b></div>
         <div class="it"><span>毫米级止损宽度</span><b class="num">${ms ? `${fp(ms.d_stop)} <small class="muted2">${pc(ms.d_stop)}</small>` : "—"}</b></div>
-        <div class="it"><span>方案杠杆（按${x.side === "short" ? "做空" : "做多"}算，仅参考）</span><b class="num">${fin(lev.l_eff) ? `${lev.l_eff.toFixed(2)}× <small class="muted2">实际 1×</small>` : "—"}</b></div></div></div></details>`;
+        <div class="it"><span>方案杠杆（按${x.side === "short" ? "做空" : "做多"}算，仅参考）</span><b class="num">${fin(lev.l_eff) ? `${lev.l_eff.toFixed(2)}× <small class="muted2">仅参考</small>` : "—"}</b></div></div></div></details>`;
   }
   const opened = new Set();
   async function loadRatr(el) {

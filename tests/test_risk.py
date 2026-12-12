@@ -45,7 +45,15 @@ def test_settings_reject_looser_risk():
     with pytest.raises(ValueError):
         S.validate(s)
     s = S.load()
-    s["risk"]["perp_leverage"] = 3
+    s["risk"]["leverage_max"] = 200  # 超过交易所上限 125
+    with pytest.raises(ValueError):
+        S.validate(s)
+    s = S.load()
+    s["risk"]["leverage_min"], s["risk"]["leverage_max"] = 50, 20  # 下限 > 上限
+    with pytest.raises(ValueError):
+        S.validate(s)
+    s = S.load()
+    s["risk"]["max_gross_exposure"] = 1.5  # 保证金合计不能超过 1 倍权益
     with pytest.raises(ValueError):
         S.validate(s)
 

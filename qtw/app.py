@@ -649,10 +649,14 @@ def _bot_summary(cfg_all: dict, bid: str) -> dict:
     pos = [{"symbol": p.symbol, "market": p.market, "side": p.side, "qty": p.qty, "entry_price": p.entry_price,
             "entry_time": p.entry_time, "mark_price": p.mark_price, "mark_time": p.mark_time, "stop_price": p.stop_price,
             "notional": p.qty * p.mark_price, "upnl": p.upnl(), "upnl_pct": p.upnl_pct(), "halted": p.symbol in bk.halts,
+            "leverage": float(p.leverage or 1.0), "liq_price": float(p.liq_price or 0.0),
+            "margin": p.qty * p.mark_price / max(1.0, float(p.leverage or 1.0)),
             "tp_price": (p.entry_price + p.direction * float(st.get("tp_r") or 0) * abs(p.entry_price - p.stop_price))
             if float(st.get("tp_r") or 0) > 0 else None}
            for p in bk.positions.values()]
     return {**out, "equity": eq, "starting_book": bk.starting, "total_return": eq / bk.starting - 1 if bk.starting else 0,
+            "margin": bk.margin(), "open_risk": bk.open_risk(),
+            "leverage_range": [c["risk"].get("leverage_min", 1), c["risk"].get("leverage_max", 1)] if float(c["risk"].get("leverage_max", 1) or 1) > 1 else None,
             "realized_pnl": bk.realized - bk.starting, "unrealized": eq - bk.realized, "gross": bk.gross(), "net": bk.net(),
             "long_notional": sum(x["notional"] for x in pos if x["side"] == "long"),
             "short_notional": sum(x["notional"] for x in pos if x["side"] == "short"),

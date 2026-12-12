@@ -51,7 +51,7 @@
         { h: "各币贡献" }, ...Object.entries(v.by_symbol || {}).map(([s, x]) => [Q.base(s), sp(x, 2)])]);
       const s3 = (v.stress || {})["3bp"] || {};
       return `<tr><td class="nw"><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${COLORS[i % COLORS.length]};margin-right:6px"></span>${esc(v.name)}</td>
-        <td class="r num ${v.return >= 0 ? "up" : "down"}">${sp(v.return)}</td><td class="r num">${sp(v.max_drawdown)}</td>
+        <td class="r num ${v.return >= 0 ? "up" : "down"}">${sp(v.return)}</td><td class="r num">${v.blown ? '<span class="tag down" title="固定本金回放里权益跌到 0 以下：真实账户中途就会爆仓">会爆仓</span>' : sp(v.max_drawdown)}</td>
         <td class="r num">${fin(v.sharpe) ? v.sharpe.toFixed(2) : "—"}</td><td class="r num">${v.trades}</td><td class="r num">${fin(v.win_rate) ? pct(v.win_rate, 0) : "—"}</td>
         <td class="r num">${fin(v.avg_R) ? v.avg_R.toFixed(2) : "—"}</td><td class="r num">${sp(v.half1)} / ${sp(v.half2)}</td><td class="r num">${sp(s3.return)}</td>
         <td><span class="tag ${tagOf(v.verdict)}" title="${esc(v.verdict)}">${esc(v.verdict.split("：")[0])}</span></td><td class="nw">${t}</td></tr>`;
@@ -61,6 +61,9 @@
       : "在这段时间里，没有哪一项风控在严格标准下比只用原止损更好。";
     return `<p style="margin:0 0 6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap"><b>${say}</b>${info}</p>
       <p class="muted2" style="margin:0 0 10px;font-size:.84rem">${Q.shT(r.time, "short")} 测试 · ${r.days} 天 · ${r.source.trades} 笔交易 · 本金 ${f2(r.E0)} USDT（不复利）· 用时 ${Math.round(r.elapsed_sec)} 秒</p>
+      ${r.leverage && r.unlevered ? `<div class="${r.leverage.liquidations || r.variants[0].max_drawdown < -0.3 ? "warnbox" : "muted2"}" style="margin:0 0 10px;font-size:.86rem">
+        逐仓杠杆 ${r.leverage.min}–${r.leverage.max} 倍（平均 ${fin(r.leverage.avg) ? r.leverage.avg.toFixed(1) : "—"} 倍），基线强平 ${r.leverage.liquidations} 笔：收益 ${sp(r.variants[0].return)}、最大回撤 ${sp(r.variants[0].max_drawdown)}。
+        同一策略按 1 倍规则：收益 ${sp(r.unlevered.return)}、最大回撤 ${sp(r.unlevered.max_drawdown)}、夏普 ${fin(r.unlevered.sharpe) ? r.unlevered.sharpe.toFixed(2) : "—"}（图上灰色虚线）</div>` : ""}
       <div class="scroll"><table class="tbl" style="white-space:nowrap"><thead><tr><th>方案</th><th class="r">收益</th><th class="r">最大回撤</th><th class="r">夏普</th><th class="r">笔数</th><th class="r">胜率</th><th class="r">平均每笔 R</th><th class="r">前半 / 后半</th><th class="r">每边 +0.03% 滑点</th><th>结论</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table></div>`;
   }
@@ -79,6 +82,10 @@
       const s = c.addLineSeries({ color: COLORS[i % COLORS.length], lineWidth: i === 0 ? 3 : 2, priceLineVisible: false, lastValueVisible: false, title: "" });
       s.setData((v.curve || []).map(([t, e]) => ({ time: Math.floor(t / 1000), value: e })));
     });
+    if (r.unlevered && r.unlevered.curve) {  // 对照：同一策略按 1 倍规则（灰色虚线）
+      const s = c.addLineSeries({ color: "#9AA39C", lineWidth: 2, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, title: "" });
+      s.setData(r.unlevered.curve.map(([t, e]) => ({ time: Math.floor(t / 1000), value: e })));
+    }
     c.timeScale().fitContent();
   }
 
@@ -104,7 +111,7 @@
     async render(el) {
       chartEl = null;
       el.innerHTML = `<section class="card" id="lbHead"></section><section class="card"><div id="lbRes"><div class="empty">加载中…</div></div>
-        <div class="chart" id="lbChart" style="margin-top:12px"></div><p class="muted2" id="lbCap" style="font-size:.78rem;margin:6px 0 0;display:none">资金曲线：每条线是一个方案（颜色和表格左边的小方块对应），粗黑线是只用原止损的基线</p></section>`;
+        <div class="chart" id="lbChart" style="margin-top:12px"></div><p class="muted2" id="lbCap" style="font-size:.78rem;margin:6px 0 0;display:none">资金曲线：每条线是一个方案（颜色和表格左边的小方块对应），粗黑线是只用原止损的基线；灰色虚线是同一策略按 1 倍规则</p></section>`;
       await load(el);
     },
     refresh(el) { if (!st || st.running || st.busy) load(el); },

@@ -51,7 +51,7 @@
     const sg = S.sig[b.id], ps = b.positions || [];
     const flatBtn = ps.length ? `<button class="btn danger-line sm" id="aFlat">一键全部平仓</button>` : "";
     const head = Q.head(`持仓与策略方向 · ${esc(Q.botShort(b))}`, `现在持仓 ${ps.length} 个。策略方向每根 K 线收盘后重新判断；和持仓方向不一致时，下次检查会自动调整`, flatBtn,
-      tip("怎么看这张表", [["策略方向", "策略现在认为该做多、做空还是观望"], ["持仓方向", "手里实际拿着的仓位"], ["止损价", "价格碰到它就自动平仓"], ["下一步", "准备开仓 / 准备平仓 / 继续持有等"],
+      tip("怎么看这张表", [["策略方向", "策略现在认为该做多、做空还是观望"], ["持仓方向", "手里实际拿着的仓位"], ["止损价", "价格碰到它就自动平仓；下面小字是逐仓强平价（越过它这笔保证金亏光，止损一定在它之前）"], ["5x 之类", "这笔永续的逐仓杠杆：按止损距离在设置的上下限之间自动选"], ["下一步", "准备开仓 / 准备平仓 / 继续持有等"],
         { note: "点一行看这个币的 K 线；「平仓」只平这一个币，之后要等信号变化才会再开同方向的仓。" }]));
     if (!b.enabled && b.id !== "main") return head + `<div class="empty">这个机器人还没打开，打开后才会判断</div>`;
     const shd = (S.shield || {})[b.id] || {}, lv = shd.symbols || {}, tr = shd.trail || {};
@@ -64,18 +64,21 @@
         const r = rows.find((x) => x.symbol === sym) || {}, p = ps.find((x) => x.symbol === sym);
         const q = Q.px(sym, p ? p.market : "perp"), px = q ? q.price : p ? p.mark_price : r.bar_close;
         const stop = p ? p.stop_price : r.state === "entry_pending" ? r.stop_price : null;
+        const lvx = p ? p.leverage : r.state === "entry_pending" ? r.leverage : null, liq = p ? p.liq_price : r.state === "entry_pending" ? r.liq_price : null;
         const why = tip(`${Q.base(sym)} 详情`, [p ? ["开仓时间", Q.shT(p.entry_time, "short")] : null, p ? ["仓位金额", `${f2(p.notional)} USDT`] : null,
+          p && p.leverage > 1 ? ["逐仓杠杆 / 保证金", `${p.leverage} 倍 / ${f2(p.margin)} USDT`] : !p && fin(lvx) && lvx > 1 ? ["计划杠杆", `${lvx} 倍逐仓`] : null,
+          fin(liq) && liq > 0 ? ["强平价", `${fp(liq)}（越过它这笔保证金亏光；止损在它之前）`] : null,
           !p && fin(r.target_notional_usdt) && r.state !== "flat" ? ["计划金额", `${f2(r.target_notional_usdt)} USDT`] : null,
           { h: "开仓条件" }, { p: esc(r.entry_timing || "—") }, { h: "平仓条件" }, { p: esc(r.exit_timing || "—") }, r.warning ? { warn: esc(r.warning) } : null, r.error ? { warn: esc(r.error) } : null]);
         const brk = (lv[sym] || []).map((x) => `<span class="tag warn" title="${esc(x.why)}">${esc(x.name)}</span>`).join(" ");
         const stg = p && tr[sym] && tr[sym].entry_time === p.entry_time ? STAGE[tr[sym].stage] || "" : "";
         return `<tr class="click" data-goto="${esc(sym)}"><td>${symCell(sym)}${p && p.halted ? ' <span class="tag warn">已暂停</span>' : ""}${brk ? " " + brk : ""}</td>
           <td>${r.side ? sideTag(r.side) : r.error ? '<span class="tag down">出错</span>' : "—"}</td>
-          <td>${p ? sideTag(p.side) : '<span class="muted2">不持仓</span>'}</td>
+          <td class="nw">${p ? sideTag(p.side) : '<span class="muted2">不持仓</span>'}${p && fin(lvx) && lvx > 1 ? ` <small class="muted2 num">${lvx}x</small>` : ""}</td>
           <td class="r num">${p ? fp(p.qty) : "—"}</td><td class="r num">${p ? fp(p.entry_price) : "—"}</td>
           <td class="r num" data-px="${esc(sym)}:${esc(p ? p.market : "perp")}">${fp(px)}</td>
           <td class="r num ${p ? ud(p.upnl) : ""}">${p ? `${sgn(p.upnl)}<br><small>${fin(p.upnl_pct) ? spct(p.upnl_pct) : ""}</small>` : "—"}</td>
-          <td class="r num">${fin(stop) && stop > 0 ? fp(stop) : "—"}${stg ? `<br><small class="up">移动止损·${stg}</small>` : ""}</td>
+          <td class="r num">${fin(stop) && stop > 0 ? fp(stop) : "—"}${stg ? `<br><small class="up">移动止损·${stg}</small>` : ""}${fin(liq) && liq > 0 ? `<br><small class="muted2">强平 ${fp(liq)}</small>` : ""}</td>
           <td>${r.state ? stateTag(r.state) : "—"}</td>
           <td class="nw"><div class="btns" style="gap:6px;flex-wrap:nowrap;justify-content:flex-end;align-items:center">${why}${p ? `<button class="btn danger-line sm" data-close="${esc(sym)}">平仓</button>` : ""}</div></td></tr>`;
       }).join("")}</tbody></table></div>`;

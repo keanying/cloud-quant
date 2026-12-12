@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
+from . import leverage as LV
 from . import minutes as MN
 from . import ratr
 from . import settings as S
@@ -124,13 +125,15 @@ def _ms(x) -> int | None:
     return int(pd.Timestamp(x).value // 1_000_000)
 
 
-def source_trades(bot: str, days: int, base: dict | None = None) -> tuple[list[dict], dict]:
+def source_trades(bot: str, days: int, base: dict | None = None, lev_off: bool = False) -> tuple[list[dict], dict]:
     """在策略周期 K 线上跑原回测，返回交易清单（含开仓时占权益比例 w）与回测摘要。"""
     from .market.base import INTERVAL_MS
     base = base or S.load()
     cfg = S.bot_cfg(base, bot)
     st = cfg["strategy"]
     cfg = {**cfg, "strategy": {**st, "rebalance_band": 0}}
+    if lev_off:  # 对照组：同一策略按旧的 1 倍规则
+        cfg = {**cfg, "risk": {**cfg["risk"], "leverage_min": 1, "leverage_max": 1}}
     st = cfg["strategy"]
     if st.get("kind") == "taker_flow":
         from . import flow
@@ -162,14 +165,15 @@ def source_trades(bot: str, days: int, base: dict | None = None) -> tuple[list[d
         reason = str(r.get("exit_reason") or "")
         status = r.get("status", "closed")
         x_ms = _ms(r.get("exit_time")) if status == "closed" else None
-        stop_kind = "止损" in reason or reason == "止盈"
+        stop_kind = "止损" in reason or reason in ("止盈", "强平")
         out.append({"symbol": r["symbol"], "side": r["side"], "dir": 1 if r["side"] == "long" else -1, "entry_ms": e_ms,
                     "entry_price": float(r["entry_price"]), "stop_dist": abs(float(r["entry_price"]) - float(r["stop_price"])),
                     "w": float(r["notional_usdt"]) / eq if eq > 0 else 0.0, "exit_ms": x_ms,
                     "exit_limit_ms": (x_ms + bar_ms) if (x_ms is not None and stop_kind) else x_ms,
                     "exit_price": float(r["exit_price"]) if r.get("exit_price") is not None and np.isfinite(r["exit_price"]) else None,
                     "reason": reason, "stop_kind": stop_kind, "status": status,
-                    "bar_ret": float(r.get("return_pct") or 0.0)})
+                    "bar_ret": float(r.get("return_pct") or 0.0),
+                    "lev": float(r.get("leverage") or 1.0) if np.isfinite(float(r.get("leverage") or 1.0)) else 1.0})
     out.sort(key=lambda x: (x["entry_ms"], x["symbol"]))
     # 反手：同一币上一笔在本笔开仓时因信号离场、方向相反
     last: dict = {}
@@ -180,7 +184,8 @@ def source_trades(bot: str, days: int, base: dict | None = None) -> tuple[list[d
     return out, {"summary": {k: res["summary"].get(k) for k in ("total_return", "max_drawdown", "sharpe", "closed_trades", "start_time", "end_time")},
                  "venue": venue, "interval": st.get("interval", "5m"), "bar_ms": bar_ms, "fee": S.taker_rate(cfg, "perp"),
                  "max_risk": float(cfg["risk"]["max_risk_per_trade"]), "max_weight": float(cfg["risk"]["max_weight_per_name"]),
-                 "tp_r": float(st.get("tp_r", 0) or 0)}
+                 "tp_r": float(st.get("tp_r", 0) or 0), "lev": LV.params(cfg["risk"], "perp"),
+                 "max_total_risk": float(cfg["risk"].get("max_total_risk", 0.2))}
 
 
 # ------------------------------------------------------------------ 单笔回放
@@ -243,9 +248,15 @@ def simulate(tr: dict, f: dict, pins: np.ndarray, var: dict, meta: dict, ctx: di
             return None
         dist = ratr.mm_stop(px, r1, r5, r15, 2 * meta["fee"], None, reversal=tr["flip"])["d_stop"]
     sp = dist / px
-    # 3) 仓位：k 还原原回测里的缩放（组合 / 单币波动率），再按新止损重算
+    lev = meta.get("lev")
+    L0 = float(tr.get("lev", 1.0) or 1.0)
+    L = L0
+    if lev and var.get("micro"):  # 止损变了 → 按新止损重新选杠杆（必要时收紧止损）
+        L, sp = LV.pick(sp, lev)
+        dist = sp * px
+    # 3) 仓位：k 还原原回测里的缩放（组合 / 单币波动率），再按新止损重算（开杠杆时单币上限按保证金：× L）
     w0, mr, mw = tr["w"], meta["max_risk"], meta["max_weight"]
-    k = max(w0 * stop_pct_base / mr if stop_pct_base > 0 else 0.0, w0 / mw)
+    k = max(w0 * stop_pct_base / mr if stop_pct_base > 0 else 0.0, w0 / (mw * L0))
     M = 1.0
     if var.get("dyn"):
         day0 = int(t[i]) // D * D
@@ -261,17 +272,23 @@ def simulate(tr: dict, f: dict, pins: np.ndarray, var: dict, meta: dict, ctx: di
         if M <= 0:
             return {"skipped": True, "why": "动态仓位 = 0（当日回撤）", "symbol": tr["symbol"], "entry_ms": tr["entry_ms"]}
     if var.get("micro") or var.get("dyn"):
-        w = k * min(min(0.05, mr * M) / sp, mw * min(1.0, M)) if sp > 0 else 0.0
+        w = k * min(min(0.05, mr * M) / sp, mw * L * min(1.0, M)) if sp > 0 else 0.0
     else:
         w = w0
-    gross_open = sum(n for (x_ms, n) in ctx["open"] if x_ms > t[i])
+    gross_open = sum(n for (x_ms, n, _r) in ctx["open"] if x_ms > t[i])  # 1 倍：名义；开杠杆：保证金
     room = E0 - gross_open
     # 原回测本来就开得了的仓位照开（它按盯市总敞口判断）；风控让仓位变大时，多出来的部分受 1 倍总仓位约束
-    notional = min(w * E0, max(w0 * E0, max(0.0, room) / (1 + fee)))
+    if lev:
+        risk_room = E0 * meta["max_total_risk"] - sum(r_ for (x_ms, _n, r_) in ctx["open"] if x_ms > t[i])
+        cap = min(max(0.0, room) * L / (1 + fee * L), max(0.0, risk_room) / sp if sp > 0 else 0.0)
+        notional = min(w * E0, max(w0 * E0, cap))
+    else:
+        notional = min(w * E0, max(w0 * E0, max(0.0, room) / (1 + fee)))
     if notional < 1.0:
         return {"skipped": True, "why": "总仓位已满", "symbol": tr["symbol"], "entry_ms": tr["entry_ms"]}
     qty = notional / px
     stop = px - d * dist
+    liq = LV.liq_price(tr["side"], px, L, lev["mmr"]) if lev and L > 1 else 0.0
     R = dist
     tp = px + d * meta["tp_r"] * R if meta["tp_r"] > 0 else None
     peak, stage, best_r = px, 0, 0.0
@@ -283,6 +300,9 @@ def simulate(tr: dict, f: dict, pins: np.ndarray, var: dict, meta: dict, ctx: di
         sig_exit = (not tr["stop_kind"]) and tr["exit_ms"] is not None and t[j] >= tr["exit_ms"]
         if sig_exit:
             exit_px, reason, jx = float(o), tr["reason"] or "信号离场", j
+            break
+        if liq and LV.crossed(tr["side"], o, liq):  # 逐仓：开盘直接跳过强平价 → 保证金亏光
+            exit_px, reason, jx = float(LV.bankrupt_price(tr["side"], px, L)), "强平", j
             break
         if (d > 0 and lo <= stop) or (d < 0 and hi >= stop):
             exit_px = float(min(o, stop) if d > 0 else max(o, stop))
@@ -317,6 +337,7 @@ def simulate(tr: dict, f: dict, pins: np.ndarray, var: dict, meta: dict, ctx: di
     seg = d * qty * (f["c"][i:jx] - px) - fee * qty * px
     return {"symbol": tr["symbol"], "side": tr["side"], "entry_ms": int(t[i]), "exit_ms": int(t[jx]), "entry": px, "exit": exit_px,
             "reason": reason, "pnl": pnl, "fees": fees, "notional": notional, "w": notional / E0, "M": M, "R_mult": (d * (exit_px - px) / R) if R else 0.0,
+            "lev": L, "margin": notional / L if lev else notional, "risk": notional * sp,
             "stop_pct": sp, "delay_min": delay, "held_min": int(jx - i), "i": i, "jx": jx, "seg": seg, "bar_ret": tr["bar_ret"], "w0": w0,
             "is_loss_stop": reason in ("止损", "移动止损", "时间止损") and pnl < 0}
 
@@ -337,7 +358,7 @@ def run_variant(trades: list, F: dict, PINS: dict, var: dict, meta: dict, E0: fl
         if r.get("skipped"):
             skipped.append(r)
             continue
-        ctx["open"].append((r["exit_ms"], r["notional"]))
+        ctx["open"].append((r["exit_ms"], r["margin"], r["risk"]))
         ctx["events"].append((r["exit_ms"], r["symbol"], r["side"], r["is_loss_stop"], r["pnl"]))
         ctx["events"].sort(key=lambda e: e[0])
         tt = f["t"][r["i"]: r["jx"]]
@@ -359,7 +380,7 @@ def metrics(eq: np.ndarray, trades: list, E0: float, T0: int) -> dict:
     peak = np.maximum.accumulate(eq)
     dd = float((eq / peak - 1).min())
     day = eq[:: 1440]
-    r = np.diff(day) / day[:-1] if len(day) > 2 else np.array([])
+    r = np.diff(day) / E0 if len(day) > 2 else np.array([])  # 固定本金（不复利）口径的日收益，权益跌破 0 也不会算乱
     sharpe = float(r.mean() / r.std() * math.sqrt(365)) if len(r) > 5 and r.std() > 0 else float("nan")
     pn = np.array([t["pnl"] for t in trades]) if trades else np.array([])
     reasons: dict = {}
@@ -371,7 +392,8 @@ def metrics(eq: np.ndarray, trades: list, E0: float, T0: int) -> dict:
             "profit_factor": float(gp / gl) if gl > 0 else float("nan"),
             "avg_R": float(np.mean([t["R_mult"] for t in trades])) if trades else float("nan"),
             "fees": float(sum(t["fees"] for t in trades)), "avg_held_min": float(np.mean([t["held_min"] for t in trades])) if trades else float("nan"),
-            "avg_weight": float(np.mean([t["w"] for t in trades])) if trades else float("nan"), "reasons": reasons}
+            "avg_weight": float(np.mean([t["w"] for t in trades])) if trades else float("nan"), "reasons": reasons,
+            "blown": bool(eq.min() <= 0)}  # 固定本金回放里权益跌到 0 以下 = 真实账户会爆仓
 
 
 def _half_returns(trades: list, E0: float, mid: int) -> tuple[float, float]:
@@ -465,7 +487,7 @@ def run(bot: str, days: int = 180, E0: float = 10_000.0, slips=(0.0, 0.0003), pr
                 row.update(m, half1=h1, half2=h2, skipped=skipped,
                            curve=[[int(T0 + k * MIN * 360), round(float(v), 2)] for k, v in enumerate(r["equity"][::360])],
                            by_symbol={s: round(sum(t["pnl"] for t in r["trades"] if t["symbol"] == s) / E0, 5) for s in F},
-                           sample=[{k: t[k] for k in ("symbol", "side", "entry_ms", "exit_ms", "entry", "exit", "reason", "pnl", "R_mult", "w", "delay_min", "held_min")}
+                           sample=[{k: t[k] for k in ("symbol", "side", "entry_ms", "exit_ms", "entry", "exit", "reason", "pnl", "R_mult", "w", "lev", "delay_min", "held_min")}
                                    for t in r["trades"][:400]])
                 if vid == "base":
                     # 一致性：1m 路径基线 vs 原回测（同一组交易，按 w 换算到 E0）
@@ -477,6 +499,20 @@ def run(bot: str, days: int = 180, E0: float = 10_000.0, slips=(0.0, 0.0003), pr
                                      "fallback_exits": int(sum(1 for t in r["trades"] if t["reason"] == "原回测离场价"))}
             row["stress"][f"{sl * 1e4:g}bp"] = {"return": m.get("return"), "max_drawdown": m.get("max_drawdown")}
         out["variants"].append(row)
+    if meta.get("lev"):
+        # 对照：同一策略按旧的 1 倍规则（原回测重跑一遍，只回放基线）
+        log("对照：1 倍规则…")
+        tr1, meta1 = source_trades(bot, days, base, lev_off=True)
+        tr1 = [x for x in tr1 if x["entry_ms"] >= replay_start and x["symbol"] in F]
+        r1 = run_variant(tr1, F, PINS, {}, meta1, E0, slips[0], T0, T1)
+        m1 = metrics(r1["equity"], r1["trades"], E0, T0)
+        h1, h2 = _half_returns(r1["trades"], E0, mid)
+        out["unlevered"] = {**{k: m1.get(k) for k in ("return", "max_drawdown", "sharpe", "trades", "win_rate", "avg_weight")},
+                            "half1": h1, "half2": h2,
+                            "curve": [[int(T0 + k * MIN * 360), round(float(v), 2)] for k, v in enumerate(r1["equity"][::360])]}
+        out["leverage"] = {"min": meta["lev"]["lo"], "max": meta["lev"]["hi"], "max_total_risk": meta["max_total_risk"],
+                           "avg": float(np.mean([x["lev"] for x in trades])) if trades else None,
+                           "liquidations": int((out["variants"][0].get("reasons") or {}).get("强平", 0))}
     b = out["variants"][0]
     for v in out["variants"]:
         v["vs_base"] = {"return": v["return"] - b["return"], "max_drawdown": v["max_drawdown"] - b["max_drawdown"],

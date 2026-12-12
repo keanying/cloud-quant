@@ -16,10 +16,11 @@ from .market.base import INTERVAL_MS
 from . import db
 from . import signal_log
 from . import ratr, shield
+from . import leverage as LV
 from .paper import ORDER_COLS, PaperBook
 from .paths import OUTPUT_DIR
 from .backtest import short_breaker
-from .risk import cap_at_entry, scale_to_room, size
+from .risk import cap_at_entry, size
 from .strategy import bar_close_equity, btc_regime_blocks_long, combine, exec_market, exec_signal, indicators, last_cross, market_of, name_vol_mult, port_vol_factor, side_of, trend_ok, chop_ok
 from .timeutil import iso, la, sh, utcnow
 
@@ -243,6 +244,31 @@ def _book_limits(venue: str, sym: str, side: str, z, flip: bool):
     return z, ""
 
 
+def exit_price(p, px: float, reason: str) -> float:
+    """强平按破产价结算（亏掉整笔逐仓保证金），其余按当前价。"""
+    if reason == "强平" and float(getattr(p, "leverage", 1) or 1) > 1:
+        return LV.bankrupt_price(p.side, p.entry_price, p.leverage)
+    return px
+
+
+_INST_MAX: dict = {}
+
+
+def inst_max_lev(venue: str, sym: str) -> float | None:
+    """交易所该合约允许的最大杠杆（公共接口，缓存 1 天）；拿不到返回 None（只按设置的上限）。"""
+    import time as _t
+    k = (venue, sym)
+    hit = _INST_MAX.get(k)
+    if hit and _t.time() - hit[1] < 86400:
+        return hit[0]
+    try:
+        v = get_client(venue).perp_spec(sym).get("max_lev")
+    except Exception:  # noqa: BLE001
+        v = None
+    _INST_MAX[k] = (v, _t.time())
+    return v
+
+
 def stop_reason(cfg, bk, p, px: float) -> str | None:
     """持仓离场检查（run_cycle 与实时止损共用）。先用现有止损线判断（不等网络），
     没触发再按移动止损更新止损线（只朝有利方向）后再判断一次。"""
@@ -257,6 +283,8 @@ def stop_reason(cfg, bk, p, px: float) -> str | None:
         moved = trailing and rec.get("entry_time") == p.entry_time and int(rec.get("stage", 0)) > 0
         return "移动止损" if moved else "ATR止损"
 
+    if getattr(p, "liq_price", 0) and LV.crossed(p.side, px, p.liq_price):
+        return "强平"  # 逐仓：价格越过强平价，整笔保证金亏光（按破产价结算，见 exit_price）
     if crossed():
         return label()
     if trailing:
@@ -305,6 +333,7 @@ def poll_stops(cfg: dict | None = None) -> list[str]:
             mkt = p.market
             if why != "止盈" or not (cfg.get("strategy") or {}).get("tp_reentry", False):
                 bk.blocks[s] = p.direction
+            px = exit_price(p, px, why)
             pnl = bk.close(s, px, kind, why, venue, data_source=q.data_source, price_time=iso(q.ts))
             _route(cfg, s, mkt, "close_long" if side == "long" else "close_short", qty, px)
             events.append(f"{s} 平{('多' if side == 'long' else '空')} @ {px:g}（{why}·实时，盈亏 {pnl:+.2f}）")
@@ -551,9 +580,10 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
         nvm = float(name_vol_mult(src["close"].to_numpy(), nv_t, nv_l, BARS_PER_YEAR_MS / INTERVAL_MS[st["interval"]])[-1]) if nv_t > 0 else 1.0
         row["name_vol_mult"] = nvm
         z = size(side=side, equity=eq, price=px, atr=row["atr"], max_risk=rk["max_risk_per_trade"] * nvm,
-                 max_weight=rk["max_weight_per_name"] * nvm, atr_mult=st["atr_stop_mult"])
+                 max_weight=rk["max_weight_per_name"] * nvm, atr_mult=st["atr_stop_mult"], lev=LV.params(rk, mkt))
         row.update({"target_notional_usdt": z.notional, "target_qty": z.qty, "target_weight": z.weight,
-                    "stop_price": z.stop_price, "stop_pct": z.stop_pct, "risk_usdt": z.risk_usdt, "capped_by": z.capped_by})
+                    "stop_price": z.stop_price, "stop_pct": z.stop_pct, "risk_usdt": z.risk_usdt, "capped_by": z.capped_by,
+                    "leverage": z.leverage, "liq_price": z.liq_price, "_z": z})
         blocked = block_active(bk, sym, row)
         tl = int(st.get("trend_ma", 0) or 0)
         tma = float(last["trend_ma"]) if tl else float("nan")
@@ -631,8 +661,8 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
         rows.append(row)
     # 待入场标的：按剩余总敞口等比缩放后的建议仓位
     pend = {r["symbol"]: r for r in rows if r.get("state") == "entry_pending"}
-    alloc = scale_to_room({s: r["target_notional_usdt"] for s, r in pend.items()},
-                          eq * rk["max_gross_exposure"] - bk.gross(), bk.fee)
+    alloc = LV.allocate({s: r["_z"] for s, r in pend.items()}, equity=eq, rk=rk, gross=bk.gross(),
+                        open_margin=bk.margin(), open_risk=bk.open_risk(), fee=bk.fee)
     for s, r in pend.items():
         if alloc[s] < r["target_notional_usdt"] - 1e-9:
             r["capped_by"] = "gross"
@@ -645,13 +675,16 @@ def compute_signals(cfg: dict, with_quotes: bool = True) -> dict:
         p = bk.positions.get(r["symbol"])
         if p and r.get("state") in ("holding", "exit_pending", "held_outside", "halted"):
             r["target_notional_usdt"] = abs(p.qty * p.mark_price)
+            r["leverage"], r["liq_price"] = float(p.leverage or 1.0), float(p.liq_price or 0.0)
             r["target_qty"] = p.qty
             r["target_weight"] = r["target_notional_usdt"] / eq if eq else 0
             r["risk_usdt"] = abs(p.qty * (p.stop_price - p.mark_price)) if p.direction * (p.mark_price - p.stop_price) > 0 else 0.0
             r["capped_by"] = cap_at_entry(
                 entry_notional=p.notional_entry, entry_price=p.entry_price, stop_price=p.stop_price,
                 entry_equity=_equity_near(led, p.entry_time, bk.starting),
-                max_risk=cfg["_pv_base_risk"]["max_risk_per_trade"], max_weight=cfg["_pv_base_risk"]["max_weight_per_name"])
+                max_risk=cfg["_pv_base_risk"]["max_risk_per_trade"], max_weight=cfg["_pv_base_risk"]["max_weight_per_name"] * float(p.leverage or 1.0))
+    for r in rows:
+        r.pop("_z", None)
     return {"generated_at": iso(utcnow()), "generated_at_la": la(utcnow()), "generated_at_sh": sh(utcnow()),
             "venue": venue, "bot": bot_of(cfg), "exec_market": xm, "interval": st["interval"], "equity": eq, "short_breaker": sb, "btc_regime": rg, "port_vol_k": cfg["_pv_k"],
             "rows": rows, "errors": errs}
@@ -701,7 +734,7 @@ def block_active(bk, sym: str, row: dict) -> bool:
     return True
 
 
-def _route(cfg, sym, market, action, qty, price, stop: float | None = None, partial: bool = False):
+def _route(cfg, sym, market, action, qty, price, stop: float | None = None, partial: bool = False, lev: float | None = None):
     """纸面执行之外，若实盘闸门全部通过才会发单；否则只记录被拦截原因。"""
     # 附加机器人只做纸面：同一交易所账户里两套策略的仓位会互相抵消，实盘只允许主策略
     mode = "live" if S.live_armed(cfg) and bot_of(cfg) == "main" else "paper"
@@ -719,6 +752,8 @@ def _route(cfg, sym, market, action, qty, price, stop: float | None = None, part
         spec = get_client(cfg["venue"]).perp_spec(sym) if market == "perp" else None
         if spec is not None and (cfg.get("live") or {}).get("ioc_open") and action.startswith("open_"):
             spec = {**spec, "ioc_cap": 0.0005 if shield.is_major(sym) else 0.001}
+        if spec is not None and lev:
+            spec = {**spec, "lever": lev}  # 开仓前在交易所把该合约设成这个逐仓杠杆
         lv = cfg.get("live") or {}
         closing = action.startswith("close_")
         if market == "perp" and closing and not partial:
@@ -794,6 +829,7 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
                 if reason and (reason != "止盈" or not st.get("tp_reentry", False)):
                     bk.blocks[s] = p.direction
             if reason:
+                px = exit_price(p, px, reason)
                 pnl = bk.close(s, px, kind, reason, venue, data_source=q.data_source, price_time=iso(q.ts))
                 _route(cfg, s, p.market, "close_long" if p.side == "long" else "close_short", p.qty, px)
                 events.append(f"{s} 平{('多' if p.side == 'long' else '空')} @ {px:g}（{reason}，盈亏 {pnl:+.2f}）")
@@ -853,9 +889,10 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
                     continue
                 risk_k, w_k = m, min(1.0, m)
             slip_k = shield.slip_stats(venue, s)["mult"] if shield.enabled(cfg, "breakers") else 1.0  # 最近滑点偏大 → 单币上限 × 0.7
+            lev = LV.params(rk, r["market"], inst_max_lev(venue, s) if r["market"] == "perp" and LV.on(rk) else None)
             z = size(side=r["side"], equity=eq, price=px, atr=atr_eff,
                      max_risk=min(0.05, rk["max_risk_per_trade"] * nvm * risk_k),
-                     max_weight=rk["max_weight_per_name"] * nvm * w_k * slip_k, atr_mult=st["atr_stop_mult"])
+                     max_weight=rk["max_weight_per_name"] * nvm * w_k * slip_k, atr_mult=st["atr_stop_mult"], lev=lev)
             if z.notional > 0 and r["market"] == "perp" and shield.enabled(cfg, "breakers"):
                 z, why = _book_limits(venue, s, r["side"], z, s in flipped)
                 if why:
@@ -863,21 +900,22 @@ def run_cycle(cfg: dict | None = None, note: str = "") -> dict:
                     continue
             if z.notional > 0:
                 want[s] = (r, px, kind, z, q)
-        room = eq * rk["max_gross_exposure"] - bk.gross()
-        alloc = scale_to_room({s: w[3].notional for s, w in want.items()}, room, bk.fee)
+        alloc = LV.allocate({s: w[3] for s, w in want.items()}, equity=eq, rk=rk, gross=bk.gross(),
+                            open_margin=bk.margin(), open_risk=bk.open_risk(), fee=bk.fee)
         for s, (r, px, kind, z, q) in want.items():
             if alloc[s] < 1.0:
                 continue
             qty = alloc[s] / px
             bk.open(symbol=s, market=r["market"], side=r["side"], qty=qty, price=px, price_kind=kind,
-                    stop=z.stop_price, signal_bar=r["as_of"], reason=f"{r['advice']}信号（{st['rule_id']}）", venue=venue,
-                    data_source=q.data_source, price_time=iso(q.ts))
-            _route(cfg, s, r["market"], "open_long" if r["side"] == "long" else "open_short", qty, px, stop=z.stop_price)
+                    stop=z.stop_price, signal_bar=r["as_of"], reason=f"{r['advice']}信号（{st['rule_id']}）" + (f"·{z.leverage:g}x" if z.leverage > 1 else ""),
+                    venue=venue, data_source=q.data_source, price_time=iso(q.ts), leverage=z.leverage, liq_price=z.liq_price)
+            _route(cfg, s, r["market"], "open_long" if r["side"] == "long" else "open_short", qty, px, stop=z.stop_price, lev=z.leverage)
             if r["market"] == "perp" and not S.live_armed(cfg):
                 es = shield.est_slip(shield.book(venue, s), "buy" if r["side"] == "long" else "sell", alloc[s])
                 if es is not None:
                     shield.record_slip(venue, s, es, "paper_est")
-            events.append(f"{s} 开{('多' if r['side'] == 'long' else '空')}·{MARKET_CN.get(r['market'], r['market'])} {qty:.6g} @ {px:g}，止损 {z.stop_price:.6g}")
+            events.append(f"{s} 开{('多' if r['side'] == 'long' else '空')}·{MARKET_CN.get(r['market'], r['market'])} {qty:.6g} @ {px:g}，止损 {z.stop_price:.6g}"
+                          + (f"，{z.leverage:g} 倍逐仓、强平 {z.liq_price:.6g}" if z.leverage > 1 else ""))
         opened = {s for s in want if s in bk.positions and alloc.get(s, 0) >= 1.0}
         shield.set_open(bot_of(cfg), bk.positions)
         _SHIELD_LAST[bot_of(cfg)] = {"time": iso(utcnow()), "blocked": guard_hits}
@@ -985,8 +1023,8 @@ def _rebalance(cfg, bk, rows: dict, opened: set, errors: dict) -> list[str]:
         s, px = it["symbol"], it["price"]
         p = bk.positions[s]
         kind, q = kinds[s]
-        if it["delta_usdt"] > 0 and shield.gate(cfg, bk, s):
-            continue  # 熔断中不加仓（减仓照常）
+        if it["delta_usdt"] > 0 and (LV.on(cfg["risk"]) or shield.gate(cfg, bk, s)):
+            continue  # 熔断中不加仓（减仓照常）；开杠杆时调仓只减不加（加仓会改变逐仓保证金与强平价）
         new_qty = max(0.0, p.qty + it["delta_usdt"] / px)
         side, mkt = p.side, p.market
         res = bk.resize(s, new_qty, px, kind, f"调仓（目标 {it['target_usdt']:.2f} USDT，偏离>{float(st['rebalance_band']):.0%}）",

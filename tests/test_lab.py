@@ -105,7 +105,7 @@ def test_gross_cap_scales_new_trade():
     d = _flat()
     f = lab.features(d)
     ctx = _ctx()
-    ctx["open"] = [(int(d["t"][500]), 9_500.0)]
+    ctx["open"] = [(int(d["t"][500]), 9_500.0, 0.0)]
     pins = np.zeros(len(d["t"]), bool)
     tr = _trade(d, w=0.1, stop_dist=50.0, entry_ms=int(d["t"][300]))  # 原回测按 5% 风险定的仓：w0 = 0.1
     # 基线：原回测开得了的仓位照开（不因回放里的盯市差别漏单）
@@ -158,3 +158,16 @@ def test_minutes_merge_dedup_and_gaps():
     d = MN._merge(None, rows)
     d = MN._merge(d, rows[:1])  # 重复的不会重复存
     assert len(d["t"]) == 3 and MN.gaps(d) == {"bars": 3, "missing": 1, "longest_gap_min": 1}
+
+
+def test_leveraged_gap_through_liquidation_loses_margin():
+    d = _flat()
+    d["o"][200:] = 85.0  # 第 200 分钟开盘直接跳空 −15%，越过 10 倍逐仓的强平价 90.5
+    d["h"][200:], d["l"][200:], d["c"][200:] = 85.05, 84.95, 85.0
+    f = lab.features(d)
+    meta = _meta(lev={"lo": 10.0, "hi": 100.0, "buf": 2.0, "mmr": 0.005}, max_total_risk=0.2)
+    tr = _trade(d, w=0.5, stop_dist=6.0, lev=10.0, exit_ms=int(d["t"][400]), exit_limit_ms=int(d["t"][400]))
+    r = lab.simulate(tr, f, np.zeros(len(d["t"]), bool), {}, meta, _ctx())
+    assert r["reason"] == "强平" and r["exit"] == pytest.approx(90.0)  # 破产价 100 × (1 − 1/10)
+    assert r["pnl"] == pytest.approx(-5_000 / 10 - r["fees"])  # 亏掉整笔保证金 + 手续费
+    assert r["margin"] == pytest.approx(500) and r["risk"] == pytest.approx(5_000 * 0.06)

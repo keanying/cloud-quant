@@ -1,4 +1,6 @@
-"""仓位计算：单笔风险 ≤ 权益×5%，单币权重 ≤ 20%，总敞口 ≤ 1×权益。"""
+"""仓位计算：单笔风险 ≤ 权益×5%，单币权重 ≤ 20%，总敞口 ≤ 1×权益。
+
+永续开杠杆时（qtw/leverage.py）：杠杆按止损距离动态选，单币权重与总敞口改按保证金算，单笔风险仍 ≤ 5%。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,22 +15,40 @@ class Sized:
     stop_price: float
     risk_usdt: float
     capped_by: str  # risk | weight | gross | none
+    leverage: float = 1.0  # 逐仓杠杆（现货 / 未开杠杆 = 1）
+    liq_price: float = 0.0  # 逐仓强平价（1 倍 = 0）
+    stop_fitted: bool = False  # 止损因放不进强平线被收紧过
+
+    @property
+    def margin(self) -> float:
+        return self.notional / max(1.0, self.leverage)
 
 
 def size(*, side: str, equity: float, price: float, atr: float, max_risk: float = 0.05,
-         max_weight: float = 0.20, atr_mult: float = 2.0, gross_room: float | None = None) -> Sized:
+         max_weight: float = 0.20, atr_mult: float = 2.0, gross_room: float | None = None,
+         lev: dict | None = None) -> Sized:
     if equity <= 0 or price <= 0 or side not in ("long", "short") or not atr or atr <= 0:
         return Sized(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "none")
     stop_dist = atr_mult * atr
     stop_pct = stop_dist / price
+    L, fitted = 1.0, False
+    if lev:
+        from .leverage import pick
+        L, sp2 = pick(stop_pct, lev)
+        if sp2 < stop_pct:
+            stop_pct, stop_dist, fitted = sp2, sp2 * price, True
     raw = equity * max_risk / stop_pct
-    cap = equity * max_weight
+    cap = equity * max_weight * L  # 开杠杆时单币上限按保证金算：名义 / L ≤ 权益 × 单币权重
     notional, by = (raw, "risk") if raw <= cap else (cap, "weight")
     if gross_room is not None and notional > gross_room:
         notional, by = max(0.0, gross_room), "gross"
     qty = notional / price
     stop = price - stop_dist if side == "long" else price + stop_dist
-    return Sized(notional, qty, notional / equity, stop_pct, stop, notional * stop_pct, by)
+    liq = 0.0
+    if L > 1:
+        from .leverage import liq_price
+        liq = liq_price(side, price, L, lev["mmr"])
+    return Sized(notional, qty, notional / equity, stop_pct, stop, notional * stop_pct, by, L, liq, fitted)
 
 
 def cap_at_entry(*, entry_notional: float, entry_price: float, stop_price: float,

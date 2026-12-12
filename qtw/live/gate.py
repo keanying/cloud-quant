@@ -85,7 +85,7 @@ class GateTrader:
             raise RuntimeError("Gate 现货没有测试网；请关闭“测试网”后再用实盘，或只做永续测试")
         if market == "perp" and action in ("open_short", "open_long"):
             _send(build(self.keys, "POST", f"/futures/usdt/positions/{symbol[:-4]}_USDT/leverage",
-                        None, query="leverage=1", testnet=self.testnet))
+                        None, query=f"leverage={int(max(1, min(125, float((spec or {}).get('lever') or 1))))}", testnet=self.testnet))
         path, p = order_request(symbol, market, action, qty, price, spec)
         return _send(build(self.keys, "POST", path, p, testnet=self.testnet and market == "perp"))
 

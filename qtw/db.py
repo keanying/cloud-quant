@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS paper_positions (
   symbol TEXT PRIMARY KEY, market TEXT NOT NULL, side TEXT NOT NULL, qty REAL NOT NULL,
   entry_price REAL NOT NULL, entry_time TEXT NOT NULL, stop_price REAL NOT NULL,
   mark_price REAL NOT NULL, mark_time TEXT NOT NULL, notional_entry REAL NOT NULL,
-  fees_paid REAL NOT NULL, signal_bar TEXT NOT NULL, venue TEXT DEFAULT '', mark_source TEXT DEFAULT ''
+  fees_paid REAL NOT NULL, signal_bar TEXT NOT NULL, venue TEXT DEFAULT '', mark_source TEXT DEFAULT '',
+  leverage REAL DEFAULT 1, liq_price REAL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS paper_blocks (symbol TEXT PRIMARY KEY, blocked_signal INTEGER NOT NULL);
@@ -103,6 +104,11 @@ def connect(path: Path | str | None = None) -> sqlite3.Connection:
         # 旧库补列：成交额（2026-12-05）
         if "quote_volume" not in {r[1] for r in conn.execute("PRAGMA table_info(candles)")}:
             conn.execute("ALTER TABLE candles ADD COLUMN quote_volume REAL")
+        # 旧库补列：逐仓杠杆与强平价（2026-12-12）
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(paper_positions)")}
+        for col, ddl in (("leverage", "REAL DEFAULT 1"), ("liq_price", "REAL DEFAULT 0")):
+            if col not in pcols:
+                conn.execute(f"ALTER TABLE paper_positions ADD COLUMN {col} {ddl}")
         conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         _CONNS[p] = conn
         return conn

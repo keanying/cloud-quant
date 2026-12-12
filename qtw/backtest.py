@@ -9,6 +9,7 @@
   * 止损在第 i 根盘中按最高/最低价检查（跳空则按开盘价成交）；
   * 权益在第 i 根收盘按各自市场的收盘价计价。
 未计资金费率与滑点（见 README）。
+永续逐仓杠杆（risk.leverage_min / leverage_max，qtw/leverage.py）：按止损距离选杠杆，开盘跳过强平价按破产价结算（"强平"）。
 趋势过滤：入场时用第 i-1 根收盘价与该市场 SMA(trend_ma) 比较，只拦截逆势新开仓，不影响已有持仓离场。
 """
 from __future__ import annotations
@@ -19,8 +20,9 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 
+from . import leverage as LV
 from . import rebalance as RB
-from .risk import scale_to_room, size
+from .risk import size
 from .settings import taker_rate
 from .strategy import btc_regime_blocks_long, exec_market, exec_signal, name_vol_mult, port_vol_factor, indicators, market_of, side_of, trend_ok, chop_ok
 
@@ -48,10 +50,13 @@ class Trade:
     status: str = "open"
     adj_pnl_usdt: float = 0.0  # 调仓减仓部分已实现的毛盈亏（不含手续费）
     resizes: int = 0  # 调仓次数（rebalance_band > 0 时）
+    leverage: float = 1.0  # 逐仓杠杆（1 = 不开杠杆 / 现货）
+    liq_price: float = 0.0  # 逐仓强平价（0 = 不会强平）
 
 
 # 空头熔断影子账本的固定仓位口径（= 默认风控参数）
-SHADOW_SIZING = {"starting_equity_usdt": 1000.0, "max_risk_per_trade": 0.05, "max_weight_per_name": 0.20, "max_gross_exposure": 1.0}
+SHADOW_SIZING = {"starting_equity_usdt": 1000.0, "max_risk_per_trade": 0.05, "max_weight_per_name": 0.20, "max_gross_exposure": 1.0,
+                 "leverage_min": 1, "leverage_max": 1}  # 影子账本固定 1 倍口径，不随杠杆设置变化
 
 
 def short_breaker(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
@@ -120,6 +125,8 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
         b = spot_d["BTCUSDT"].sort_values("open_time").set_index("open_time")
         RGL = btc_regime_blocks_long(b["close"], rg_n).reindex(idx).fillna(False).to_numpy(dtype=bool)
     MK = {"long": "perp", "short": "perp"} if xm == "perp" else {"long": "spot", "short": "perp"}
+    LEV = {sd: LV.params(rk, MK[sd]) for sd in ("long", "short")}  # 永续逐仓杠杆（qtw/leverage.py；None = 1 倍）
+    lev_on = LV.on(rk)
     # 可选组合波动率目标（默认关闭，port_vol_target = 0）：每根开盘前用最近 port_vol_lookback 根收盘权益的年化波动 σ
     # 算 k = min(1, 目标/σ)，新开仓与调仓的单笔风险上限、单币权重上限都 × k（总敞口上限不变）。
     pv_t, pv_l = float(st.get("port_vol_target", 0) or 0), int(st.get("port_vol_lookback", 180) or 180)
@@ -200,11 +207,13 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
                 continue
             z = size(side=sd, equity=eq_prev, price=P(sd, "open", s)[i], atr=P(sd, "atr", s)[i - 1],
                      max_risk=risk_now * NVM[MK[sd]][s][i - 1], max_weight=w_now * NVM[MK[sd]][s][i - 1],
-                     atr_mult=st["atr_stop_mult"])
+                     atr_mult=st["atr_stop_mult"], lev=LEV[sd])
             if z.notional > 0:
                 want[s] = (sg, z)
-        room = eq_prev * float(rk["max_gross_exposure"]) - gross
-        alloc = scale_to_room({s: z.notional for s, (_, z) in want.items()}, room, fee)
+        o_px = {s: P(t.side, "open", s)[i] for s, t in pos.items()}
+        alloc = LV.allocate({s: z for s, (_, z) in want.items()}, equity=eq_prev, rk=rk, gross=gross,
+                            open_margin=sum(abs(t.qty) * o_px[s] / t.leverage for s, t in pos.items()),
+                            open_risk=sum(LV.pos_risk(t.side, t.qty, o_px[s], t.stop_price) for s, t in pos.items()), fee=fee)
         for s, (sg, z) in want.items():
             notional = alloc[s]
             if notional < 1.0:
@@ -214,11 +223,12 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
             f = notional * FEE[MK[side_of(sg)]]
             realized -= f
             tgt = float(px) + (1 if sg > 0 else -1) * tp_r * abs(float(px) - z.stop_price) if tp_r > 0 else float("nan")
-            pos[s] = Trade(s, MK[side_of(sg)], side_of(sg), when, float(px), qty, notional, z.stop_price, tgt, fees_usdt=f)
+            pos[s] = Trade(s, MK[side_of(sg)], side_of(sg), when, float(px), qty, notional, z.stop_price, tgt, fees_usdt=f,
+                           leverage=z.leverage, liq_price=z.liq_price)
             entry_i[s] = i
         # 2b) 可选：浮盈加仓（默认关闭，pyramid_r = 0）。前一根收盘浮盈 ≥ k×R（R = |入场价 − 止损|）
         #     时在本根开盘加仓一次：名义 = min(f × 原名义, 单币权重余量, 总敞口余量)；入场价改为加权均价，止损不动。
-        if pyr_k > 0 and pyr_f > 0:
+        if pyr_k > 0 and pyr_f > 0 and not lev_on:  # 开杠杆时不做浮盈加仓（加仓会把强平价拉近）
             room_add = eq_prev * float(rk["max_gross_exposure"]) - sum(abs(t.qty) * P(t.side, "open", q)[i] for q, t in pos.items())
             for s in list(pos):
                 t = pos[s]
@@ -255,6 +265,8 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
                               {q: float(P(t.side, "atr", q)[i - 1]) for q, t in held.items()},
                               equity=eq_prev, new_notional=new_n, cfg=cfg_eff, gross_now=g_now, fee=fee,
                               name_mult={q: float(NVM[MK[t.side]][q][i - 1]) for q, t in held.items()})
+            if lev_on:  # 开杠杆时调仓只减不加（加仓会改变逐仓保证金与强平价）
+                rb_plan = [it for it in rb_plan if it["delta_usdt"] < 0]
             for it in rb_plan:  # 与引擎 _rebalance 同一个计划函数（qtw/rebalance.py）
                 q, px, delta = it["symbol"], it["price"], it["delta_usdt"]
                 t = pos[q]
@@ -286,6 +298,10 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
                 close(s, o, when, "止盈", i)
                 if not tp_re:
                     blocked[s] = 1 if t.side == "long" else -1
+            elif t.liq_price and LV.crossed(t.side, o, t.liq_price):
+                # 逐仓：开盘直接跳过强平价 → 整笔保证金亏光（按破产价结算）
+                close(s, LV.bankrupt_price(t.side, t.entry_price, t.leverage), when, "强平", i)
+                blocked[s] = 1 if t.side == "long" else -1
             elif t.side == "long" and lo <= t.stop_price:
                 close(s, min(o, t.stop_price), when, "ATR止损", i)
                 blocked[s] = 1
@@ -340,6 +356,10 @@ def run_backtest(data: dict[str, dict[str, pd.DataFrame]], cfg: dict) -> dict:
         "avg_bars_held": float(np.mean([t.bars_held for t in closed])) if closed else float("nan"),
         "fees_usdt": sum(t.fees_usdt for t in closed + open_trades),
         "stop_exits": sum(1 for t in closed if t.exit_reason == "ATR止损"),
+        "liquidations": sum(1 for t in closed if t.exit_reason == "强平"),
+        "leverage_min": rk.get("leverage_min", 1) if lev_on else 1, "leverage_max": rk.get("leverage_max", 1) if lev_on else 1,
+        "avg_leverage": float(np.mean([t.leverage for t in closed + open_trades])) if closed + open_trades else float("nan"),
+        "max_total_risk": rk.get("max_total_risk") if lev_on else None,
         "take_profit_exits": sum(1 for t in closed if t.exit_reason == "止盈"),
         "avg_gross_exposure_pct": float((ec["gross_exposure"] / ec["equity"]).mean()),
         "benchmark": f"{btc} 现货买入持有", "benchmark_return": bh,

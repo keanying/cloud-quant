@@ -45,8 +45,9 @@ def plan(positions: dict, prices: dict, atrs: dict, *, equity: float, new_notion
         if not px or px <= 0:
             continue
         nm = float((name_mult or {}).get(s, 1.0))  # 单币波动率封顶系数（name_vol_target，默认 1）
+        L = float(getattr(p, "leverage", 1.0) or 1.0)  # 开杠杆时单币上限按保证金算
         v = target_notional(side=p.side, price=px, stop=p.stop_price, atr=atrs.get(s), equity=equity,
-                            max_risk=float(rk["max_risk_per_trade"]) * nm, max_weight=float(rk["max_weight_per_name"]) * nm,
+                            max_risk=float(rk["max_risk_per_trade"]) * nm, max_weight=float(rk["max_weight_per_name"]) * nm * L,
                             atr_mult=float(st["atr_stop_mult"]), mode=mode)
         if v > 0:
             tg[s] = v
@@ -54,6 +55,9 @@ def plan(positions: dict, prices: dict, atrs: dict, *, equity: float, new_notion
     if tot <= 0:
         return []
     k = min(1.0, max(0.0, equity * float(rk["max_gross_exposure"]) - new_notional) / (tot * (1 + fee)))
+    from .leverage import on as lev_on
+    if lev_on(rk):  # 开杠杆：调仓只减不加（调用方丢掉加仓），总额度已由开仓时的保证金 / 风险预算约束，这里不再按名义缩放
+        k = 1.0
     out = []
     for s, v in tg.items():
         p, px = positions[s], prices[s]

@@ -40,4 +40,7 @@ def test_shadow_book_ignores_account_sizing():
 
 def test_shadow_sizing_matches_default_risk():
     for k, v in B.SHADOW_SIZING.items():
+        if k in ("leverage_min", "leverage_max"):
+            assert v == 1  # 影子账本固定 1 倍口径（默认设置已改为 10–100 倍杠杆）
+            continue
         assert S.DEFAULTS["risk"][k] == v

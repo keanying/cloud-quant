@@ -103,8 +103,15 @@ DEFAULTS: dict[str, Any] = {
         "starting_equity_usdt": 1000.0,
         "max_risk_per_trade": 0.05,
         "max_weight_per_name": 0.20,
-        "max_gross_exposure": 1.0,  # 总敞口 ≤ 1 倍权益
-        "perp_leverage": 1,  # v1 保守：永续 1 倍保证金，不放大
+        "max_gross_exposure": 1.0,  # 总敞口 ≤ 1 倍权益（永续开杠杆时按保证金算：保证金合计 ≤ 1 倍权益）
+        # 2026-12-12 按用户要求：永续逐仓杠杆 10–100 倍，按止损距离动态选，强平距离 ≥ liq_buffer × 止损距离
+        # （下限杠杆放不下时收紧止损）。单笔风险仍 ≤ 5%；所有持仓按止损算的风险合计 ≤ max_total_risk。
+        # leverage_max = 1 → 回到旧的 1 倍规则。公式见 qtw/leverage.py
+        "leverage_min": 10,
+        "leverage_max": 100,
+        "max_total_risk": 0.20,
+        "liq_buffer": 2.0,
+        "mmr": 0.005,
         "allow_spot_long": True,
         "allow_perp_short": True,
     },
@@ -293,8 +300,20 @@ def validate(s: dict) -> dict:
         raise ValueError("单笔风险上限不能超过 5%（已约定规则）")
     if not 0 < rk["max_weight_per_name"] <= 0.20:
         raise ValueError("单币权重上限不能超过 20%（已约定规则）")
-    if float(rk["max_gross_exposure"]) > 1.0 or int(rk["perp_leverage"]) != 1:
-        raise ValueError("v1 仅支持 1 倍总敞口与 1 倍永续保证金")
+    rk.pop("perp_leverage", None)  # 旧字段（固定 1 倍）已由 leverage_min / leverage_max 取代
+    if float(rk["max_gross_exposure"]) > 1.0:
+        raise ValueError("总敞口（开杠杆时为保证金合计）不能超过 1 倍权益")
+    rk["leverage_min"], rk["leverage_max"] = int(rk.get("leverage_min", 1) or 1), int(rk.get("leverage_max", 1) or 1)
+    if rk["leverage_max"] <= 1:
+        rk["leverage_min"] = 1  # 上限 1 = 关闭杠杆，回到 1 倍规则
+    if not 1 <= rk["leverage_min"] <= rk["leverage_max"] <= 125:
+        raise ValueError("杠杆需满足 1 ≤ 下限 ≤ 上限 ≤ 125")
+    rk["max_total_risk"] = float(rk.get("max_total_risk", 0.2))
+    if not 0.05 <= rk["max_total_risk"] <= 0.40:
+        raise ValueError("全部持仓风险合计上限需在 5%–40% 之间")
+    rk["liq_buffer"], rk["mmr"] = float(rk.get("liq_buffer", 2.0)), float(rk.get("mmr", 0.005))
+    if not 1.25 <= rk["liq_buffer"] <= 5 or not 0.001 <= rk["mmr"] <= 0.05:
+        raise ValueError("强平缓冲需在 1.25–5 倍、维持保证金率需在 0.1%–5% 之间")
     if s["venue"] not in ("okx", "gate"):
         raise ValueError("交易所只能是 okx 或 gate")
     syms = [x.strip().upper().replace("/", "").replace("-", "") for x in s["symbols"] if x.strip()]
