@@ -635,7 +635,10 @@ def _bot_summary(cfg_all: dict, bid: str) -> dict:
     st = c["strategy"]
     b = (cfg_all.get("bots") or {}).get(bid, {})
     enabled = True if bid == "main" else bool(b.get("enabled"))
+    rk_ = c["risk"]
     out = {"id": bid, "name": "主策略 4h 双均线" if bid == "main" else c.get("_bot_name", bid), "enabled": enabled,
+           "horizon": c.get("_horizon", "long"), "leverage": [rk_.get("leverage_min", 1), rk_.get("leverage_max", 1)],
+           "max_risk_per_trade": rk_.get("max_risk_per_trade"), "max_total_risk": rk_.get("max_total_risk"),
            "paper_only": bid != "main", "symbols": list(c.get("symbols") or []), "interval": st["interval"], "exec_market": st.get("exec_market", "perp"),
            "fast_ma": st["fast_ma"], "slow_ma": st["slow_ma"], "trend_ma": st.get("trend_ma", 0),
            "atr_stop_mult": st["atr_stop_mult"], "btc_regime_ma": st.get("btc_regime_ma", 0),

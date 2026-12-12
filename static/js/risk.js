@@ -11,12 +11,15 @@
 
   // [路径, 标签, 类型, 选项 / 单位, 说明, 百分比显示]
   const RISK = [
-    ["risk.max_risk_per_trade", "每笔最多亏 %", "number", "", "碰到止损时，这一笔最多亏总资金的百分之几（不超过 5%）", 1],
     ["risk.max_weight_per_name", "每个币最多买 %", "number", "", "单个币的仓位最多占总资金的百分之几（不超过 20%；开杠杆时按保证金算）", 1],
-    ["risk.leverage_min", "最低杠杆（倍）", "number", "", "永续逐仓杠杆下限。每笔按止损距离在上下限之间自动选：止损越近杠杆越高，强平线至少在止损 2 倍远处"],
-    ["risk.leverage_max", "最高杠杆（倍）", "number", "", "上限（不超过该合约交易所允许的最大杠杆）；设成 1 = 不开杠杆，回到 1 倍规则"],
-    ["risk.max_total_risk", "全部持仓最多亏 %", "number", "", "开杠杆时：所有持仓同时打到止损，合计最多亏总资金的百分之几（5%–40%）", 1],
     ["risk.starting_equity_usdt", "起始资金 USDT", "number", "", "模拟账户的本金，重置账户时生效"],
+  ];
+  // 长线（顶层 risk.*，主策略）/ 短线（short_risk.*，1 小时、主动量等短周期机器人）各一组
+  const HZ = (p) => [
+    [`${p}.max_risk_per_trade`, "每笔最多亏 %", "number", "", "碰到止损时，这一笔最多亏总资金的百分之几（不超过 5%）。杠杆再高，亏到止损也只亏这么多", 1],
+    [`${p}.leverage_min`, "最低杠杆（倍）", "number", "", "永续逐仓杠杆下限。每笔按止损距离在上下限之间自动选：止损越近杠杆越高，强平线至少在止损 2 倍远处"],
+    [`${p}.leverage_max`, "最高杠杆（倍）", "number", "", "上限（不超过该合约交易所允许的最大杠杆）；设成 1 = 不开杠杆，回到 1 倍规则"],
+    [`${p}.max_total_risk`, "全部持仓最多亏 %", "number", "", "开杠杆时：所有持仓同时打到止损，合计最多亏总资金的百分之几（5%–40%）", 1],
   ];
   const GROSS = [["risk.max_gross_exposure", "总仓位上限（倍）", "number", "", "所有仓位加起来 ÷ 总资金，不超过 1 倍；开杠杆时按保证金算（保证金合计 ÷ 总资金）"]];
   const STRAT = [
@@ -80,7 +83,7 @@
     const on = !!val(`bots.${id}.enabled`);
     return `<section class="card w2">${Q.head(`${esc(Q.botShort(bb))} ${on ? '<span class="tag up">已打开</span>' : '<span class="tag gray">已关闭</span>'}`, esc(Q.botDesc(bb)),
         `<button class="switch" role="switch" aria-checked="${on}" aria-label="打开 ${esc(Q.botShort(bb))}" data-sw="bots.${id}.enabled"><span></span></button>`, t)}
-      ${more(`bot-${id}`, "参数", `<div class="form">${(flow ? BOT_FLOW(id) : BOT_MA(id)).map(field).join("")}</div>${tfBox}
+      ${more(`bot-${id}`, "参数", `<div class="form">${field([`bots.${id}.horizon`, "归属", "select", [["short", "短线"], ["long", "长线"]], "决定用「常用设置」里哪一组杠杆和风险"])}${(flow ? BOT_FLOW(id) : BOT_MA(id)).map(field).join("")}</div>${tfBox}
       <div class="btns"><button class="btn danger-line sm" data-reset="${esc(id)}">重置这个机器人的账户</button></div>`)}</section>`;
   }
 
@@ -169,9 +172,13 @@
     const list = syms || cfg.symbols;
     el.innerHTML = `
       <section class="card">${Q.head("常用设置", "控制每笔亏多少、每个币买多少、交易哪些币。改完点底部的「保存」。", "",
-          tip("仓位怎么算", ["开仓金额 = min(总资金 × 每笔最多亏 ÷ 止损距离, 总资金 × 每个币最多买)", { warn: "每笔最多亏 ≤ 5%、每个币 ≤ 20%、总仓位 ≤ 1 倍、永续 1 倍杠杆是硬性限制，超过会被拒绝。" }]))}
+          tip("仓位怎么算", ["开仓金额 = 总资金 × 每笔最多亏 ÷ 止损距离", "永续逐仓杠杆按止损距离在上下限之间自动选；单币保证金 ≤ 每个币最多买、保证金合计 ≤ 1 倍", { warn: "每笔最多亏 ≤ 5%、每个币 ≤ 20%、保证金合计 ≤ 1 倍、杠杆 ≤ 125 倍是硬性限制，超过会被拒绝。" }]))}
         <div class="list"><div class="it"><span>自动交易</span><button class="switch" role="switch" aria-checked="${!!(S.at && S.at.worker.running)}" aria-label="自动交易" id="rWorker"><span></span></button></div></div>
         <div class="form">${RISK.map(field).join("")}</div>
+        <h3 style="margin:4px 0 0;display:flex;gap:6px;align-items:center">长线 <span class="muted2" style="font-weight:400;font-size:.84rem">主策略 4h</span> ${tip("长线", ["4 小时、日线周期的机器人用这一组", "按 1 分钟回放：主策略 300 天 1 倍规则 +58.7% / 回撤 −13.8%，10–100 倍 +389.5% / 回撤 −36.1%（不复利）"])}</h3>
+        <div class="form">${HZ("risk").map(field).join("")}</div>
+        <h3 style="margin:4px 0 0;display:flex;gap:6px;align-items:center">短线 <span class="muted2" style="font-weight:400;font-size:.84rem">1 小时、主动量 5m</span> ${tip("短线", ["1 小时及更短周期的机器人用这一组（机器人卡片里可以改归属）", "短线止损近、杠杆自动更高（平均约 30 倍），每笔风险要比长线小得多", { warn: "按 1 分钟回放：每笔 5% 时 1 小时策略中途会爆仓。默认值的回放结果见 README「短线 / 长线」。" }])}</h3>
+        <div class="form">${HZ("short_risk").map(field).join("")}</div>
         <h3 style="margin:4px 0 0;display:flex;gap:6px;align-items:center">交易哪些币 <span class="muted2" style="font-weight:400;font-size:.84rem">${list.length} 个</span> ${tip("交易哪些币", ["1–30 个 USDT 交易对，输入 BTC 或 BTCUSDT 都可以", "移除一个币不会平掉它已有的仓位，止损照常"])}</h3>
         <div class="chips">${list.map((s) => `<span class="chip">${Q.coin(s)}${esc(Q.base(s))}<button type="button" data-rm="${esc(s)}" aria-label="移除 ${esc(s)}">×</button></span>`).join("")}</div>
         <form id="rAdd" style="display:flex;gap:8px;flex-wrap:wrap"><input class="inp" style="flex:1 1 160px;max-width:260px" placeholder="添加币种，如 LINK" id="rSym"><button class="btn line">添加</button></form>

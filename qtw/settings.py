@@ -15,6 +15,9 @@ from .timeutil import iso, utcnow
 
 LIVE_CONFIRM_PHRASE = "我已了解实盘交易可能亏损全部资金"
 
+# 短线风险组的默认每笔风险 / 全部持仓风险上限（10–100 倍杠杆下按 1 分钟回放选定，见 README「短线 / 长线」）
+SHORT_RISK_DEFAULT, SHORT_TOTAL_DEFAULT = 0.005, 0.20
+
 DEFAULTS: dict[str, Any] = {
     "venue": "okx",  # okx | gate —— 行情与（未来的）实盘交易所
     "symbols": ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "AVAXUSDT"],
@@ -115,6 +118,9 @@ DEFAULTS: dict[str, Any] = {
         "allow_spot_long": True,
         "allow_perp_short": True,
     },
+    # 2026-12-12：短线 / 长线分组。顶层 risk = 长线（主策略 4h）；短线机器人（horizon = "short"，默认按周期：
+    # 4h / 1d = 长线，其余 = 短线）在 bot_cfg 里先套用这一组，再套机器人自己的 risk 覆盖。键只能是下面四个
+    "short_risk": {"leverage_min": 10, "leverage_max": 100, "max_risk_per_trade": SHORT_RISK_DEFAULT, "max_total_risk": SHORT_TOTAL_DEFAULT},
     # 手续费（bps，1 bp = 0.01%）。2026-11-10 按 kean 实际账户费率：现货 maker 0.08% / taker 0.10%，
     # 永续 maker 0.02% / taker 0.051%。策略在下一根开盘以市价成交，按 taker 计费、每条市价腿各收一次。
     # taker_bps 为旧版单一费率字段（仅在缺少分市场费率时回退使用）。
@@ -132,6 +138,7 @@ DEFAULTS: dict[str, Any] = {
         "fast": {
             "name": "短周期 1h 双均线",
             "enabled": False,
+            "horizon": "short",
             "strategy": {"rule_id": "dual_ma_trend_1h_fast", "interval": "1h", "fast_ma": 50, "slow_ma": 150, "trend_ma": 100,
                          "btc_regime_ma": 1200, "btc_regime_interval": "4h",
                          "port_vol_lookback": 720, "name_vol_lookback": 480, "lookback_bars": 200},
@@ -142,6 +149,7 @@ DEFAULTS: dict[str, Any] = {
         "flow": {
             "name": "多周期主动买卖量",
             "enabled": False,
+            "horizon": "short",
             "strategy": {"rule_id": "taker_flow_mtf_v1", "kind": "taker_flow", "interval": "5m", "fast_ma": 2, "slow_ma": 3,
                          "trend_ma": 0, "btc_regime_ma": 0, "confirm_bars": 1, "atr_stop_mult": 4.0, "rebalance_band": 0,
                          "port_vol_target": 0, "name_vol_target": 0, "chop_n": 0, "tp_r": 0, "lookback_bars": 120,
@@ -168,6 +176,9 @@ DEFAULTS: dict[str, Any] = {
         "native_stops": False,
     },
 }
+
+HORIZON_KEYS = ("leverage_min", "leverage_max", "max_risk_per_trade", "max_total_risk")
+HORIZON_CN = {"long": "长线", "short": "短线"}
 
 _LOCK = threading.RLock()
 PATH = DATA_DIR / "settings.yaml"
@@ -331,6 +342,18 @@ def validate(s: dict) -> dict:
     at = s.setdefault("autotune", {})
     at["bots"] = {str(k): bool(v) for k, v in (at.get("bots") or {}).items()}
     at["every_hours"] = int(min(168, max(6, float(at.get("every_hours", 24)))))
+    sr = s.get("short_risk")
+    if sr:  # 短线风险组：只允许四个键，取值套用与顶层 risk 相同的校验
+        bad = [k for k in sr if k not in HORIZON_KEYS]
+        if bad:
+            raise ValueError(f"短线风险设置只能包含 {' / '.join(HORIZON_KEYS)}，多了：{bad}")
+        tmp = copy.deepcopy({k: v for k, v in s.items() if k not in ("bots", "short_risk")})
+        tmp["risk"] = _merge(tmp["risk"], sr)
+        try:
+            validate(tmp)
+        except ValueError as e:
+            raise ValueError(f"短线：{e}") from None
+        s["short_risk"] = {k: tmp["risk"][k] for k in sr}
     bots = s.get("bots") or {}
     if not isinstance(bots, dict):
         raise ValueError("bots 必须是 {id: 配置}")
@@ -338,6 +361,8 @@ def validate(s: dict) -> dict:
         if not str(bid).isidentifier() or bid == "main" or len(str(bid)) > 24:
             raise ValueError(f"机器人 id 无效：{bid}（字母数字下划线，且不能叫 main）")
         b["enabled"] = bool(b.get("enabled", False))
+        if b.get("horizon") not in (None, "", "long", "short"):
+            raise ValueError(f"机器人 {bid}：horizon 只能是 long（长线）或 short（短线）")
         validate_bot(s, bid)  # 合并后的有效配置也必须通过同一套风控校验
     return s
 
@@ -351,17 +376,33 @@ def _validate_flow(st: dict) -> None:
         raise ValueError("主动买卖量策略固定用 5m 收盘决策")
 
 
-def bot_cfg(s: dict, bot: str | None) -> dict:
-    """某个机器人的有效配置：主配置 + 该机器人的 strategy / risk 覆盖，带 _bot 标记。main / 空 = 主策略。"""
+def horizon_of(s: dict, bot: str | None) -> str:
+    """长线 / 短线：主策略固定长线；附加机器人看 horizon 字段，没写就按周期（4h / 1d = 长线，其余 = 短线）。"""
     if not bot or bot == "main":
-        return {**s, "_bot": "main"}
+        return "long"
+    b = (s.get("bots") or {}).get(bot) or {}
+    h = b.get("horizon")
+    if h in HORIZON_CN:
+        return h
+    iv = ((b.get("strategy") or {}).get("interval")) or (s.get("strategy") or {}).get("interval", "4h")
+    return "long" if iv in ("4h", "1d") else "short"
+
+
+def bot_cfg(s: dict, bot: str | None) -> dict:
+    """某个机器人的有效配置：主配置 +（短线机器人）短线风险组 + 该机器人的 strategy / risk 覆盖，带 _bot / _horizon 标记。
+    main / 空 = 主策略（长线，直接用顶层 risk）。"""
+    if not bot or bot == "main":
+        return {**s, "_bot": "main", "_horizon": "long"}
     b = (s.get("bots") or {}).get(bot)
     if b is None:
         raise KeyError(f"没有这个机器人：{bot}")
+    hz = horizon_of(s, bot)
     out = copy.deepcopy({k: v for k, v in s.items() if k != "bots"})
     out["strategy"] = _merge(out["strategy"], b.get("strategy") or {})
+    if hz == "short":
+        out["risk"] = _merge(out["risk"], {k: v for k, v in (s.get("short_risk") or {}).items() if k in HORIZON_KEYS})
     out["risk"] = _merge(out["risk"], b.get("risk") or {})
-    out["_bot"], out["_bot_name"] = bot, b.get("name") or bot
+    out["_bot"], out["_bot_name"], out["_horizon"] = bot, b.get("name") or bot, hz
     return out
 
 

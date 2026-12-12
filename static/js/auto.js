@@ -15,8 +15,15 @@
         <button class="btn ghost" id="aKill" title="关闭自动交易，并平掉所有机器人的全部持仓">紧急停止</button></div>`;
   }
 
+  const HZN = { long: "长线", short: "短线" };
+  const hzInfo = (b) => (b.leverage && b.leverage[1] > 1 ? `${b.leverage[0]}–${b.leverage[1]} 倍` : "1 倍") + (fin(b.max_risk_per_trade) ? ` · 每笔最多亏 ${+(b.max_risk_per_trade * 100).toFixed(2)}%` : "");
   function bots(d) {
-    return Q.head("机器人", "每个机器人用自己的一份模拟资金；点一行切换下面显示的内容") + `<div style="display:flex;flex-direction:column;gap:10px">${d.bots.map((b) => {
+    const groups = ["long", "short"].map((h) => [h, d.bots.filter((b) => (b.horizon || "long") === h)]).filter(([, l]) => l.length);
+    return Q.head("机器人", "按长线 / 短线分组，每组一套杠杆和风险设置（在「策略设置」改）；每个机器人用自己的一份模拟资金，点一行切换下面显示的内容") + groups.map(([h, list]) =>
+      `<h3 style="margin:6px 0 8px;display:flex;gap:8px;align-items:baseline">${HZN[h]} <small class="muted2" style="font-weight:400">${esc(hzInfo(list[0]))}</small></h3>` + row(list, d)).join("");
+  }
+  function row(list, d) {
+    return `<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:8px">${list.map((b) => {
       const sw = b.id === "main" ? `<span class="tag ${d.worker.running ? "up" : "gray"}">跟随总开关</span>` : `<button class="switch" role="switch" aria-checked="${b.enabled}" aria-label="启用 ${esc(Q.botShort(b))}" data-bot-sw="${esc(b.id)}"><span></span></button>`;
       return `<div class="botrow ${b.id === S.bot ? "sel" : ""}" data-pick="${esc(b.id)}" role="button" tabindex="0" aria-pressed="${b.id === S.bot}">
         <div class="bn"><b>${esc(Q.botShort(b))}${b.validated ? "" : ' <span class="tag warn">未验证</span>'}</b><span>${esc(Q.botDesc(b))}</span></div>

@@ -155,3 +155,54 @@ def test_live_set_leverage_uses_chosen_lever():
     assert okx_live.lever_str({"lever": 22.0}) == "22"
     assert okx_live.lever_str(None) == "1"
     assert okx_live.lever_str({"lever": 300}) == "125"
+
+
+# ---------- 短线 / 长线分组 ----------
+def test_horizon_groups_apply_short_risk():
+    s = S.load()
+    s["risk"].update(max_risk_per_trade=0.05, leverage_min=10, leverage_max=100)
+    s["short_risk"] = {"leverage_min": 20, "leverage_max": 50, "max_risk_per_trade": 0.01, "max_total_risk": 0.1}
+    assert S.horizon_of(s, "main") == "long" and S.horizon_of(s, "fast") == "short" and S.horizon_of(s, "flow") == "short"
+    m, f = S.bot_cfg(s, "main"), S.bot_cfg(s, "fast")
+    assert m["_horizon"] == "long" and m["risk"]["max_risk_per_trade"] == 0.05 and m["risk"]["leverage_min"] == 10
+    assert f["_horizon"] == "short" and (f["risk"]["max_risk_per_trade"], f["risk"]["leverage_min"], f["risk"]["leverage_max"]) == (0.01, 20, 50)
+    s["bots"]["fast"]["risk"] = {"max_risk_per_trade": 0.02}  # 机器人自己的覆盖优先
+    assert S.bot_cfg(s, "fast")["risk"]["max_risk_per_trade"] == 0.02
+    s["bots"]["fast"]["horizon"] = "long"  # 改归属 → 用长线那组
+    assert S.bot_cfg(s, "fast")["risk"]["leverage_min"] == 10
+    s["bots"]["fast"].pop("horizon")
+    s["bots"]["fast"]["strategy"]["interval"] = "4h"  # 没写归属：按周期，4h = 长线
+    assert S.horizon_of(s, "fast") == "long"
+
+
+def test_short_risk_validation():
+    s = S.load()
+    s["short_risk"] = {"max_risk_per_trade": 0.08}  # 超过 5%
+    with pytest.raises(ValueError, match="短线"):
+        S.validate(s)
+    s = S.load()
+    s["short_risk"] = {"max_weight_per_name": 0.1}  # 只允许四个键
+    with pytest.raises(ValueError):
+        S.validate(s)
+    s = S.load()
+    s["bots"]["fast"]["horizon"] = "mid"
+    with pytest.raises(ValueError):
+        S.validate(s)
+    assert set(S.DEFAULTS["short_risk"]) == set(S.HORIZON_KEYS)
+    assert S.DEFAULTS["bots"]["fast"]["horizon"] == S.DEFAULTS["bots"]["flow"]["horizon"] == "short"
+
+
+def test_settings_api_saves_short_risk():
+    from fastapi.testclient import TestClient
+    from qtw.app import app
+    c = TestClient(app)
+    r = c.put("/api/settings", json={"short_risk": {"max_risk_per_trade": 0.01, "leverage_max": 50}})
+    assert r.status_code == 200, r.text
+    s = S.load()
+    assert s["short_risk"]["max_risk_per_trade"] == 0.01 and s["short_risk"]["leverage_max"] == 50
+    assert S.bot_cfg(s, "fast")["risk"]["leverage_max"] == 50 and S.bot_cfg(s, "main")["risk"]["leverage_max"] == 100
+    assert c.put("/api/settings", json={"short_risk": {"max_risk_per_trade": 0.2}}).status_code == 400
+    from qtw import app as app_mod
+    assert app_mod._bot_summary(s, "main")["horizon"] == "long"  # noqa: SLF001
+    f = app_mod._bot_summary(s, "fast")  # noqa: SLF001
+    assert f["horizon"] == "short" and f["leverage"] == [10, 50] and f["max_risk_per_trade"] == 0.01

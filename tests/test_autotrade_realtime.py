@@ -60,7 +60,7 @@ def test_bot_cfg_merges_and_validates():
     assert S.bot_ids(s) == ["main", "fast"]
     b = S.bot_cfg(s, "fast")
     assert b["_bot"] == "fast" and b["strategy"]["interval"] == "1h" and b["strategy"]["btc_regime_interval"] == "4h"
-    assert b["strategy"]["exec_market"] == "perp" and b["risk"]["max_risk_per_trade"] == s["risk"]["max_risk_per_trade"]
+    assert b["strategy"]["exec_market"] == "perp" and b["risk"]["max_risk_per_trade"] == s["short_risk"]["max_risk_per_trade"]  # 短线组
     assert "bots" not in b and S.bot_cfg(s, "main")["_bot"] == "main"
     bad = copy.deepcopy(s)
     bad["bots"]["fast"]["risk"]["max_risk_per_trade"] = 0.2  # 超过 5% 规则
